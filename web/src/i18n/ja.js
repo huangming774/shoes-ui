@@ -649,6 +649,8 @@ export default {
     tgBotSection: 'Telegram 自動アラート＆対話型運用ボット',
     tgInteractiveEnable: '対話型 Telegram 運用ボットを有効化（ロングポーリング・ポート開放不要）',
     tgInteractiveHint: '対応コマンド: /status, /cluster, /inbounds, /find, /sub, /reload_shoes, /restart_shoes, /backup, /id',
+    tgAdminUserIds: '管理者 User ID 許可リスト（対話コマンド用）',
+    tgAdminUserIdsHint: '管理コマンドを許可する個人の Telegram User ID（正の整数、カンマ区切り；/id で確認）を入力。空欄時は上の Chat ID の個人 ID のみ継承し、通知グループ（負の ID）のメンバーには権限を付与しません。/backup は個人チャット限定です。',
     tgPublicSubQuery: '一般ユーザーによる /sub <トークンまたはUUID> での通信量照会を許可',
     tgApiBaseUrl: 'カスタム Telegram API ベース URL（任意）',
     tgAlertsLabel: '管理者 Chat ID へ通知するイベント：',

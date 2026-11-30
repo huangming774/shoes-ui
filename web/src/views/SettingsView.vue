@@ -418,6 +418,11 @@
               <span>{{ t('settings.tgPublicSubQuery') }}</span>
             </a-space>
           </a-col>
+          <a-col v-if="form.tg_bot.interactive_enabled" :xs="24" :md="24">
+            <a-form-item :label="t('settings.tgAdminUserIds')" :extra="t('settings.tgAdminUserIdsHint')" style="margin-bottom: 4px">
+              <a-input v-model:value="form.tg_bot.admin_user_ids" placeholder="123456789, 987654321" />
+            </a-form-item>
+          </a-col>
         </a-row>
 
         <div style="margin-bottom: 12px">
@@ -821,6 +826,7 @@ const form = reactive({
   tg_backup_enabled: false,
   tg_bot: {
     interactive_enabled: false,
+    admin_user_ids: '',
     allow_public_sub_query: false,
     notify_login_success: false,
     notify_login_failure: true,
@@ -947,6 +953,7 @@ function formatTime(unixSec) {
 function applyTgBotDefaults(tb = {}) {
   form.tg_bot = {
     interactive_enabled: Boolean(tb.interactive_enabled),
+    admin_user_ids: tb.admin_user_ids || '',
     allow_public_sub_query: Boolean(tb.allow_public_sub_query),
     notify_login_success: Boolean(tb.notify_login_success),
     notify_login_failure: tb.notify_login_failure !== false,

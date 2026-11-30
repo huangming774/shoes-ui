@@ -90,12 +90,12 @@
 - **双引擎数据库支持（默认 SQLite · 可选 PostgreSQL）**
   - 默认零配置使用内嵌 **SQLite (WAL)**；同时内置**纯 Rust PostgreSQL 驱动**（`tokio-postgres` + `rustls`，零 `libpq` / C 依赖，完整兼容全部 8 平台 `musl` 静态发布包），原生支持本地 PostgreSQL 14–18 与云托管 PostgreSQL（RDS / Neon / Supabase，兼容 `sslmode=disable|prefer|require|verify-ca|verify-full` 及真实 TLS 签名校验）。
   - 支持连接优先级：`--db-url` → `SHOES_PANEL_DB_URL` / `DATABASE_URL` → `<data_dir>/database.json`（Unix `0600` 权限）→ 默认 SQLite；面板设置页实时展示当前数据库引擎与脱敏目标。
-  - **双向无损迁移与流式一致性备份**：PostgreSQL 备份通过独立短连接开启 `REPEATABLE READ READ ONLY` + 服务端游标流式导出标准 `.db`（不阻塞主连接且保持多表同一时间点快照），结合 `shoes-panel db use-postgres --url ... --migrate` / `use-sqlite --migrate` 或 `s-ui` 菜单 `19` 可随时在 SQLite ↔ PostgreSQL 间无损切换。
-  - 针对 PostgreSQL 深度优化：有界 Prepared Statement 缓存、TCP Keepalive 与只读断线自动重连、单批 `UPDATE ... FROM (VALUES ...)` 流量汇总、选择性非空 `port_range` 部分索引（`idx_inbounds_port_range` + `UNION` 零全表扫描）与并发安全单调序列校准。
+  - **双向无损迁移与流式一致性备份**：PostgreSQL 备份通过独立短连接开启 `REPEATABLE READ READ ONLY` + 服务端游标直接流式落盘为标准 `.db`（零整库内存占用且保持多表同一时间点快照）；恢复在单事务内加表级 `EXCLUSIVE` 锁先写 `pre-restore-*.db` 再原子替换，杜绝并发写入丢失窗口；结合 `shoes-panel db use-postgres --url ... --migrate`（内置活动源识别与重复迁移防覆盖）/ `use-sqlite --migrate` 或 `s-ui` 菜单 `19` 可随时无损切换。
+  - 针对 PostgreSQL 深度优化：有界 Prepared Statement 缓存、TCP Keepalive 与只读断线自动重连、版本化无锁启动检查（`db status` / `backup` 纯只读零 DDL 锁）、单批 `UPDATE ... FROM (VALUES ...)` 流量汇总、选择性非空 `port_range` 与客户端凭据部分索引及并发安全单调序列校准；严格校验 `database.json` 且脱敏仅展示主机/端口/库名。
 - **备份还原、Telegram 告警/交互式 Bot、2FA 双因素认证与在线运维**
   - 前端静态资源通过 `rust-embed` 编译进单个 `shoes-panel` 二进制文件，无外部运行时依赖；内置 **10 国语言完整本地化**（简体中文、繁體中文、English、Русский、فارسی 含原生 RTL 布局、日本語、한국어、Tiếng Việt、Türkçe、Español），自动识别浏览器语言并同步切换 Ant Design 组件语言。
-  - **登录 2FA (RFC 6238 TOTP) 双因素认证**：支持 Google Authenticator / 1Password / Authy 等任意标准验证器扫码绑定（±1 步长容错 + 原子防重放保护）与 **8 组一次性恢复码**（SHA-256 哈希存储，支持重新生成）；提供终端应急解锁 `shoes-panel totp disable` / `shoes-panel reset --disable-totp` 及 `s-ui` 菜单 `18`。
-  - **Telegram 主动告警与长轮询交互式 Bot**：支持无需公网 Webhook 的长轮询（`getUpdates`）交互命令（`/status`、`/cluster`、`/traffic`、`/inbounds`、`/backup`、`/sub`、`/help`，支持自定义反代 API Base URL 与可选公开查订阅开关），并支持**登录成功/失败告警、多节点集群离线/恢复告警、入站到期/超额自动停用告警、主机 CPU/内存/磁盘高负载告警**（内置防抖冷却）与定时备份推送。
+  - **登录 2FA (RFC 6238 TOTP) 双因素认证**：支持 Google Authenticator / 1Password / Authy 等任意标准验证器扫码绑定（±1 步长容错 + PG 多实例 `FOR UPDATE` 行锁与 CAS 防重放保护）与 **8 组一次性恢复码**（SHA-256 哈希存储，支持重新生成）；提供终端应急解锁 `shoes-panel totp disable` / `shoes-panel reset --disable-totp` 及 `s-ui` 菜单 `18`。
+  - **Telegram 主动告警与长轮询交互式 Bot**：支持无需公网 Webhook 的长轮询（`getUpdates`）交互命令（`/status`、`/cluster`、`/inbounds`、`/find`、`/sub`、`/reload_shoes`、`/restart_shoes`、`/backup`、`/id`，支持自定义反代 API Base URL 与可选索引加速公开查订阅）；告警推送目标（`tg_chat_id`）与**管理员个人 User ID 白名单**严格分离（告警群成员绝不继承管理/备份权限，`/backup` 仅限管理员私聊且纳入自动保留清理），并支持**登录成功/失败告警、多节点集群离线/恢复告警、入站到期/超额自动停用告警、主机 CPU/内存/磁盘高负载告警**与定时备份推送。
   - **数据库备份与一键恢复**：支持网页端手动下载 / 上传 `.db` 一键在线恢复（SQLite / PostgreSQL 双引擎通用，含完整性校验、外键检查与恢复前自动保存 `pre-restore-*.db` 安全快照）、本地备份历史管理与定时自动备份。
   - **网页端在线运维**：支持网页端一键重启面板、检测 GitHub 新版本、一键在线升级面板（SHA-256 校验）与一键升级 `shoes` 内核（失败自动回滚）。
   - **安全防护**：Argon2id 密码哈希、登录防爆破锁定（连续失败 8 次锁定 5 分钟并返回 `429`）、HttpOnly + HTTPS 自动 `Secure` 会话 Cookie、支持仅修改用户名与默认弱口令提醒，以及与 3x-ui 一致的**动态安全根路径**（修改后无需重启立即生效，未匹配路径返回 404）。

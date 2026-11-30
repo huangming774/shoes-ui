@@ -649,6 +649,8 @@ export default {
     tgBotSection: 'Telegram Proaktif Uyarılar ve Etkileşimli Bot',
     tgInteractiveEnable: 'Etkileşimli Telegram Yönetim Botunu Etkinleştir (long-polling, port gerektirmez)',
     tgInteractiveHint: 'Komutlar: /status, /cluster, /inbounds, /find, /sub, /reload_shoes, /restart_shoes, /backup, /id',
+    tgAdminUserIds: 'Yönetici User ID İzin Listesi (etkileşimli komutlar)',
+    tgAdminUserIdsHint: 'Yönetici komutlarına izin verilen kişisel Telegram User ID\'lerini girin (pozitif tam sayılar, virgülle ayrılmış; /id ile öğrenin). Boşsa yalnızca yukarıdaki Chat ID içindeki pozitif özel ID\'ler devralınır; uyarı grupları (negatif ID) asla yetki vermez ve /backup yalnızca özel sohbette çalışır.',
     tgPublicSubQuery: 'Kullanıcıların /sub <token_veya_UUID> ile kota sorgulamasına izin ver',
     tgApiBaseUrl: 'Özel Telegram API Temel URL (isteğe bağlı)',
     tgAlertsLabel: 'Yönetici Chat ID adreslerine gönderilecek uyarılar:',

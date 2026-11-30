@@ -649,6 +649,8 @@ export default {
     tgBotSection: 'هشدارهای هوشمند و ربات تعاملی تلگرام',
     tgInteractiveEnable: 'فعال‌سازی ربات مدیریتی تعاملی تلگرام (بدون نیاز به پورت Webhook)',
     tgInteractiveHint: 'دستورات: /status، /cluster، /inbounds، /find، /sub، /reload_shoes، /restart_shoes، /backup، /id',
+    tgAdminUserIds: 'فهرست User ID مدیران (برای دستورات ربات)',
+    tgAdminUserIdsHint: 'فقط شناسه‌های عددی مثبت کاربران مدیر تلگرام را وارد کنید (با کاما جدا شود؛ برای مشاهده /id بفرستید). در صورت خالی بودن فقط شناسه‌های خصوصی مثبت از Chat ID بالا پذیرفته می‌شوند؛ اعضای گروه هشدار (شناسه منفی) دسترسی مدیر یا بکاپ نمی‌گیرند و /backup فقط در گفتگوی خصوصی مجاز است.',
     tgPublicSubQuery: 'اجازه به کاربران عادی برای استعلام حجم با /sub <توکن_یا_UUID>',
     tgApiBaseUrl: 'آدرس سفارشی پروکسی Telegram API (اختیاری)',
     tgAlertsLabel: 'ارسال خودکار هشدارها به مدیر:',

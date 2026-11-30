@@ -649,6 +649,8 @@ export default {
     tgBotSection: 'Cảnh báo chủ động & Bot vận hành Telegram tương tác',
     tgInteractiveEnable: 'Bật Bot vận hành Telegram tương tác (long-polling, không cần mở cổng)',
     tgInteractiveHint: 'Lệnh: /status, /cluster, /inbounds, /find, /sub, /reload_shoes, /restart_shoes, /backup, /id',
+    tgAdminUserIds: 'Danh sách User ID quản trị (cho lệnh tương tác)',
+    tgAdminUserIdsHint: 'Nhập Telegram User ID cá nhân được phép dùng lệnh quản trị (số nguyên dương, cách nhau bằng dấu phẩy; gửi /id để xem). Để trống sẽ chỉ kế thừa ID cá nhân dương từ Chat ID ở trên; nhóm cảnh báo (ID âm) không bao giờ cấp quyền quản trị/sao lưu và /backup chỉ chạy trong tin nhắn riêng.',
     tgPublicSubQuery: 'Cho phép người dùng tự tra cứu dung lượng qua /sub <token_hoặc_UUID>',
     tgApiBaseUrl: 'URL Telegram API tùy chỉnh (tùy chọn)',
     tgAlertsLabel: 'Sự kiện gửi cảnh báo tới Chat ID quản trị:',

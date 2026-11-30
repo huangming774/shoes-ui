@@ -649,6 +649,8 @@ export default {
     tgBotSection: 'Telegram 보안 알림 및 대화형 운영 봇',
     tgInteractiveEnable: '대화형 Telegram 운영 봇 활성화 (롱폴링, 포트 개방 불필요)',
     tgInteractiveHint: '명령어: /status, /cluster, /inbounds, /find, /sub, /reload_shoes, /restart_shoes, /backup, /id',
+    tgAdminUserIds: '관리자 User ID 허용 목록 (대화형 명령 권한)',
+    tgAdminUserIdsHint: '관리 명령을 허용할 개인 Telegram User ID(양의 정수, 쉼표 구분; /id 로 확인)를 입력하세요. 비워두면 위 Chat ID 중 개인 ID만 상속하며, 알림 그룹(음수 ID) 멤버에게는 관리자/백업 권한이 부여되지 않습니다. /backup 은 1:1 DM 전용입니다.',
     tgPublicSubQuery: '일반 사용자의 /sub <토큰 또는 UUID> 트래픽 조회 허용',
     tgApiBaseUrl: '사용자 지정 Telegram API 프록시 URL (선택)',
     tgAlertsLabel: '관리자 Chat ID로 발송할 알림 이벤트:',

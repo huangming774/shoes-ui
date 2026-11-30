@@ -649,6 +649,8 @@ export default {
     tgBotSection: 'Оповещения безопасности и интерактивный Telegram-бот',
     tgInteractiveEnable: 'Включить интерактивного Telegram-бота (long-polling без вебхуков)',
     tgInteractiveHint: 'Команды: /status, /cluster, /inbounds, /find, /sub, /reload_shoes, /restart_shoes, /backup, /id',
+    tgAdminUserIds: 'Белый список User ID админов (для команд бота)',
+    tgAdminUserIdsHint: 'Укажите личные числовые Telegram User ID админов (положительные числа через запятую; узнайте через /id). Если пусто, наследуются только личные ID из Chat ID; участники групп оповещений (отрицательные ID) не получают прав админа, а /backup работает только в ЛС.',
     tgPublicSubQuery: 'Разрешить пользователям проверять трафик через /sub <токен_или_UUID>',
     tgApiBaseUrl: 'Свой URL прокси Telegram API (необязательно)',
     tgAlertsLabel: 'Отправлять уведомления администраторам:',

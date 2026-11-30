@@ -57,9 +57,28 @@ impl DbConfig {
         }
     }
 
-    pub fn is_postgres(&self) -> bool {
-        self.driver.eq_ignore_ascii_case("postgres")
-            || self.driver.eq_ignore_ascii_case("postgresql")
+    pub fn kind(&self) -> Result<DbKind> {
+        let d = self.driver.trim().to_ascii_lowercase();
+        match d.as_str() {
+            "sqlite" => Ok(DbKind::Sqlite),
+            "postgres" | "postgresql" => {
+                if self.url.trim().is_empty() {
+                    bail!("database.json specifies postgres driver but url is empty");
+                }
+                let mode = pg_ssl_mode(&self.url);
+                let effective = normalize_pg_url_sslmode(&self.url, &mode);
+                let _cfg: tokio_postgres::Config = effective.parse().with_context(|| {
+                    format!(
+                        "invalid PostgreSQL connection string in database config ({})",
+                        mask_db_url(&self.url)
+                    )
+                })?;
+                Ok(DbKind::Postgres)
+            }
+            other => bail!(
+                "Unsupported database driver '{other}' in database.json (expected 'sqlite' or 'postgres')"
+            ),
+        }
     }
 }
 
@@ -90,9 +109,7 @@ pub fn resolve_db_config(data_dir: &Path, cli_db_url: Option<&str>) -> Result<Db
             .with_context(|| format!("failed to read {}", cfg_path.display()))?;
         let cfg: DbConfig = serde_json::from_str(&txt)
             .with_context(|| format!("invalid JSON in {}", cfg_path.display()))?;
-        if cfg.is_postgres() && cfg.url.trim().is_empty() {
-            bail!("database.json specifies postgres driver but url is empty");
-        }
+        let _ = cfg.kind()?;
         return Ok(cfg);
     }
     Ok(DbConfig::sqlite())
@@ -107,14 +124,17 @@ pub fn parse_db_url_to_config(raw: &str) -> Result<DbConfig> {
         || trimmed.starts_with("postgresql://")
         || trimmed.contains("host=")
     {
-        return Ok(DbConfig::postgres(trimmed));
+        let cfg = DbConfig::postgres(trimmed);
+        let _ = cfg.kind()?;
+        return Ok(cfg);
     }
     bail!(
-        "Unsupported database URL '{trimmed}'. Expected postgres://user:pass@host:5432/dbname or sqlite"
+        "Unsupported database URL. Expected postgres://user:pass@host:5432/dbname or sqlite"
     )
 }
 
 pub fn save_db_config(data_dir: &Path, cfg: &DbConfig) -> Result<()> {
+    let _ = cfg.kind()?;
     std::fs::create_dir_all(data_dir)?;
     let path = db_config_path(data_dir);
     let json = serde_json::to_string_pretty(cfg)?;
@@ -129,28 +149,74 @@ pub fn save_db_config(data_dir: &Path, cfg: &DbConfig) -> Result<()> {
     Ok(())
 }
 
-/// Masks credentials in a PostgreSQL connection URL for safe display in logs, CLI info, and Web UI.
+/// Returns canonical `(hosts_ports, dbname)` for safe display and duplicate-target comparison.
+/// Never includes credentials, query strings, or unparsed key-value parameters.
+fn extract_pg_target_identity(raw: &str) -> Option<(Vec<(String, u16)>, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mode = pg_ssl_mode(trimmed);
+    let effective = normalize_pg_url_sslmode(trimmed, &mode);
+    let cfg: tokio_postgres::Config = effective.parse().ok()?;
+    let hosts = cfg.get_hosts();
+    let ports = cfg.get_ports();
+    let mut endpoints = Vec::new();
+    for (idx, h) in hosts.iter().enumerate() {
+        let host_str = match h {
+            tokio_postgres::config::Host::Tcp(s) => s.to_ascii_lowercase(),
+            #[cfg(unix)]
+            tokio_postgres::config::Host::Unix(p) => p.to_string_lossy().into_owned(),
+        };
+        let port = ports
+            .get(idx)
+            .or_else(|| ports.first())
+            .copied()
+            .unwrap_or(5432);
+        endpoints.push((host_str, port));
+    }
+    if endpoints.is_empty() {
+        endpoints.push(("localhost".to_string(), 5432));
+    }
+    let dbname = cfg
+        .get_dbname()
+        .or_else(|| cfg.get_user())
+        .unwrap_or("postgres")
+        .to_string();
+    Some((endpoints, dbname))
+}
+
+/// Returns true if two PostgreSQL connection strings refer to the same host/port/database target.
+pub fn pg_urls_same_target(a: &str, b: &str) -> bool {
+    match (extract_pg_target_identity(a), extract_pg_target_identity(b)) {
+        (Some(ia), Some(ib)) => ia == ib,
+        _ => a.trim() == b.trim(),
+    }
+}
+
+/// Formats a PostgreSQL connection target safely for logs, CLI status, and Web UI
+/// using ONLY host, port, and database name — never exposing credentials, query params,
+/// or key-value passwords (even those containing spaces).
 pub fn mask_db_url(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    if let Ok(mut parsed) = url::Url::parse(trimmed) {
-        if parsed.password().is_some() {
-            let _ = parsed.set_password(Some("***"));
-        }
-        return parsed.to_string();
+    if let Some((endpoints, dbname)) = extract_pg_target_identity(trimmed) {
+        let authority = endpoints
+            .into_iter()
+            .map(|(h, p)| {
+                if h.contains(':') && !h.starts_with('[') && !h.starts_with('/') {
+                    format!("[{h}]:{p}")
+                } else {
+                    format!("{h}:{p}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        return format!("postgres://{authority}/{dbname}");
     }
-    // Key-value libpq format fallback: redact password=...
-    let mut parts = Vec::new();
-    for tok in trimmed.split_whitespace() {
-        if tok.to_ascii_lowercase().starts_with("password=") {
-            parts.push("password=***".to_string());
-        } else {
-            parts.push(tok.to_string());
-        }
-    }
-    parts.join(" ")
+    "postgres://<redacted>".to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -967,6 +1033,46 @@ impl<'a> SqlTx<'a> {
         self.query_opt(sql, params)?
             .ok_or_else(|| anyhow!("expected 1 row from query, got 0"))
     }
+
+    /// Streams rows of `table` in batches using a server-side PostgreSQL cursor within this
+    /// already-open transaction (e.g. while holding table locks during atomic pre-restore backup).
+    pub fn stream_pg_table_batches(
+        &mut self,
+        table: &'static str,
+        cols: &'static [&'static str],
+        mut on_batch: impl FnMut(&[Vec<SqlVal>]) -> Result<()>,
+    ) -> Result<()> {
+        let SqlTx::Postgres { tx, rt, .. } = self else {
+            bail!("stream_pg_table_batches called on non-PostgreSQL transaction");
+        };
+        let cols_sql = cols.join(", ");
+        let fetch_size = (800 / cols.len()).clamp(1, 100);
+        rt.block_on(tx.execute(
+            &format!(
+                "DECLARE shoes_prerestore_cur NO SCROLL CURSOR FOR SELECT {cols_sql} FROM {table}"
+            ),
+            &[],
+        ))?;
+        let fetch_sql = format!("FETCH {fetch_size} FROM shoes_prerestore_cur");
+        let stream_res: Result<()> = (|| {
+            loop {
+                let pg_rows = rt.block_on(tx.query(&fetch_sql, &[]))?;
+                if pg_rows.is_empty() {
+                    break;
+                }
+                let mut batch = Vec::with_capacity(pg_rows.len());
+                for r in &pg_rows {
+                    batch.push(SqlRow::from_postgres(r)?.into_values());
+                }
+                on_batch(&batch)?;
+            }
+            Ok(())
+        })();
+        let close_res = rt.block_on(tx.execute("CLOSE shoes_prerestore_cur", &[]));
+        stream_res?;
+        close_res?;
+        Ok(())
+    }
 }
 
 pub enum SqlBackend {
@@ -987,6 +1093,23 @@ impl SqlBackend {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
+        )?;
+        Ok(Self::Sqlite {
+            conn: Mutex::new(conn),
+            path_display: db_path.to_string_lossy().replace('\\', "/"),
+        })
+    }
+
+    /// Opens an existing SQLite database without changing journal_mode or creating new files.
+    pub fn open_sqlite_existing(db_path: &Path) -> Result<Self> {
+        if !db_path.is_file() {
+            bail!("SQLite database {} does not exist yet", db_path.display());
+        }
+        let conn = Connection::open(db_path)
+            .with_context(|| format!("failed to open sqlite db at {}", db_path.display()))?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
         Ok(Self::Sqlite {
@@ -1382,8 +1505,33 @@ mod tests {
         );
         assert_eq!(
             mask_db_url("postgres://postgres:123@127.0.0.1:5432/shoesui"),
-            "postgres://postgres:***@127.0.0.1:5432/shoesui"
+            "postgres://127.0.0.1:5432/shoesui"
         );
+        assert_eq!(
+            mask_db_url("postgres://postgres@127.0.0.1:5432/shoesui?password=secret123&sslmode=require"),
+            "postgres://127.0.0.1:5432/shoesui"
+        );
+        assert_eq!(
+            mask_db_url("host=127.0.0.1 port=5432 user=postgres password='my secret pass' dbname=shoesui"),
+            "postgres://127.0.0.1:5432/shoesui"
+        );
+        assert!(!mask_db_url("postgres://u:secret@127.0.0.1/db?password=leak").contains("secret"));
+        assert!(!mask_db_url("postgres://u:secret@127.0.0.1/db?password=leak").contains("leak"));
+        assert_eq!(mask_db_url("not a valid pg dsn password=secret"), "postgres://<redacted>");
+        assert!(pg_urls_same_target(
+            "postgres://postgres:123@127.0.0.1:5432/shoesui?sslmode=disable",
+            "host=127.0.0.1 port=5432 dbname=shoesui user=other password=abc"
+        ));
+        assert!(!pg_urls_same_target(
+            "postgres://postgres:123@127.0.0.1:5432/shoesui",
+            "postgres://postgres:123@127.0.0.1:5432/otherdb"
+        ));
+        assert!(DbConfig {
+            driver: "postgress".into(),
+            url: "postgres://postgres:123@127.0.0.1:5432/shoesui".into()
+        }
+        .kind()
+        .is_err());
         assert!(is_strictly_readonly_select("SELECT * FROM settings WHERE key = 'delete'"));
         assert!(is_strictly_readonly_select("WITH counts AS (SELECT id FROM inbounds) SELECT * FROM counts"));
         assert!(!is_strictly_readonly_select("INSERT INTO routing_rules (priority) VALUES (?1) RETURNING id"));

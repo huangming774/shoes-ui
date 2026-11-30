@@ -35,7 +35,7 @@ use crate::models::{
     DEFAULT_LETSENCRYPT_TOS,
 };
 use crate::ops_util::{
-    backups_dir, build_backup_caption, check_github_updates, create_local_backup,
+    backups_dir, build_backup_caption, check_github_updates, create_local_backup_file,
     list_local_backups, parse_wireguard_conf, register_cloudflare_warp, sanitize_backup_filename,
     schedule_panel_restart, send_backup_to_telegram, sync_rule_source_group, upgrade_panel_binary,
     upgrade_shoes_binary,
@@ -3087,8 +3087,8 @@ async fn api_backup_now(
     let settings = state.db.get_settings().map_err(internal_err)?;
     let retain = settings.auto_backup_retain_count.clamp(1, 100) as usize;
     let db = state.db.clone();
-    let (entry, bytes) =
-        tokio::task::spawn_blocking(move || create_local_backup(&db, "manual", Some(retain)))
+    let (entry, backup_path) =
+        tokio::task::spawn_blocking(move || create_local_backup_file(&db, "manual", Some(retain)))
             .await
             .map_err(internal_err)?
             .map_err(internal_err)?;
@@ -3099,6 +3099,9 @@ async fn api_backup_now(
             && !settings.tg_bot_token.trim().is_empty()
             && !settings.tg_chat_id.trim().is_empty())
     {
+        let bytes = tokio::fs::read(&backup_path)
+            .await
+            .map_err(internal_err)?;
         let host = if !settings.public_host.trim().is_empty() {
             settings.public_host.clone()
         } else {
@@ -4250,6 +4253,188 @@ async fn totp_2fa_and_telegram_alerts_and_interactive_bot_e2e() -> anyhow::Resul
     // Emergency SSH CLI force-disable clears 2FA cleanly
     assert!(db.disable_totp_force_cli()?);
     assert_eq!(db.get_totp_status()?, (false, 0));
+
+    tg_srv.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn telegram_group_alert_chat_does_not_grant_admin_or_backup_privileges() -> anyhow::Result<()> {
+    #[derive(Default)]
+    struct MockGroupTgState {
+        sent_messages: parking_lot::Mutex<Vec<(String, String)>>,
+        sent_documents: parking_lot::Mutex<Vec<String>>,
+        queued_updates: parking_lot::Mutex<Vec<Value>>,
+    }
+
+    let tg_state = Arc::new(MockGroupTgState::default());
+    let tg_router = {
+        let st_msg = tg_state.clone();
+        let st_doc = tg_state.clone();
+        let st_upd = tg_state.clone();
+        Router::new()
+            .route(
+                "/bottest_token/sendMessage",
+                post(move |Json(body): Json<Value>| {
+                    let st = st_msg.clone();
+                    async move {
+                        let cid = body["chat_id"]
+                            .as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| body["chat_id"].to_string());
+                        let txt = body["text"].as_str().unwrap_or("").to_string();
+                        st.sent_messages.lock().push((cid, txt));
+                        Json(json!({ "ok": true, "result": { "message_id": 1 } }))
+                    }
+                }),
+            )
+            .route(
+                "/bottest_token/sendDocument",
+                post(move |body: axum::body::Bytes| {
+                    let st = st_doc.clone();
+                    async move {
+                        let raw = String::from_utf8_lossy(&body).into_owned();
+                        st.sent_documents.lock().push(raw);
+                        Json(json!({ "ok": true, "result": { "message_id": 2 } }))
+                    }
+                }),
+            )
+            .route(
+                "/bottest_token/getUpdates",
+                post(move |Json(body): Json<Value>| {
+                    let st = st_upd.clone();
+                    async move {
+                        let offset = body["offset"].as_i64().unwrap_or(0);
+                        let out = {
+                            let mut q = st.queued_updates.lock();
+                            q.retain(|u| u["update_id"].as_i64().unwrap_or(0) >= offset);
+                            q.clone()
+                        };
+                        if out.is_empty() {
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                        Json(json!({ "ok": true, "result": out }))
+                    }
+                }),
+            )
+    };
+
+    let tg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let tg_port = tg_listener.local_addr()?.port();
+    let tg_srv = tokio::spawn(async move {
+        let _ = axum::serve(tg_listener, tg_router).await;
+    });
+    let mock_tg_base = format!("http://127.0.0.1:{tg_port}");
+
+    let panel_dir = tempfile::tempdir()?;
+    let db = Arc::new(crate::db::Database::open(
+        &panel_dir.path().join("panel.db"),
+        panel_dir.path(),
+    )?);
+    let mut settings = db.get_settings()?;
+    settings.tg_bot_token = "test_token".to_string();
+    // Notification destination is an alert supergroup (negative ID) and admin_user_ids is EMPTY!
+    settings.tg_chat_id = "-1001234567890".to_string();
+    settings.tg_bot.admin_user_ids = String::new();
+    settings.tg_bot.api_base_url = mock_tg_base;
+    settings.tg_bot.interactive_enabled = true;
+    db.save_settings(&settings)?;
+
+    let proc_mgr = crate::process::ShoesProcessManager::new(db.clone());
+    let monitor = crate::monitor::RuntimeMonitor::new(db.clone(), proc_mgr.clone());
+    let state = AppState::new(db.clone(), proc_mgr, monitor, &settings);
+
+    // Phase 1: Alert group member tries `/status` and `/backup` -> MUST be silently rejected!
+    {
+        let mut q = tg_state.queued_updates.lock();
+        q.push(json!({
+            "update_id": 200,
+            "message": {
+                "chat": { "id": -1001234567890i64, "type": "supergroup" },
+                "from": { "id": 77777 },
+                "text": "/status"
+            }
+        }));
+        q.push(json!({
+            "update_id": 201,
+            "message": {
+                "chat": { "id": -1001234567890i64, "type": "supergroup" },
+                "from": { "id": 77777 },
+                "text": "/backup"
+            }
+        }));
+        // Marker `/id` so we know updates 200 & 201 were processed!
+        q.push(json!({
+            "update_id": 202,
+            "message": {
+                "chat": { "id": -1001234567890i64, "type": "supergroup" },
+                "from": { "id": 77777 },
+                "text": "/id"
+            }
+        }));
+    }
+    state.telegram.notify_settings_changed();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while tg_state.sent_messages.lock().is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    }
+    assert_eq!(tg_state.sent_messages.lock().len(), 1);
+    assert!(tg_state.sent_messages.lock()[0].1.contains("普通访客"));
+    assert!(tg_state.sent_documents.lock().is_empty());
+
+    // Phase 2: Explicitly authorize personal User ID 10001 while keeping alert group -1001234567890
+    settings.tg_bot.admin_user_ids = "10001".to_string();
+    db.save_settings(&settings)?;
+    {
+        let mut q = tg_state.queued_updates.lock();
+        // Group member 77777 still denied `/backup`
+        q.push(json!({
+            "update_id": 203,
+            "message": {
+                "chat": { "id": -1001234567890i64, "type": "supergroup" },
+                "from": { "id": 77777 },
+                "text": "/backup"
+            }
+        }));
+        // Authorized admin 10001 sending `/backup` INSIDE the alert group -> MUST be refused (no DB leak to group!)
+        q.push(json!({
+            "update_id": 204,
+            "message": {
+                "chat": { "id": -1001234567890i64, "type": "supergroup" },
+                "from": { "id": 10001 },
+                "text": "/backup"
+            }
+        }));
+        // Authorized admin 10001 sending `/backup` in PRIVATE DM -> ALLOWED!
+        q.push(json!({
+            "update_id": 205,
+            "message": {
+                "chat": { "id": 10001, "type": "private" },
+                "from": { "id": 10001 },
+                "text": "/backup"
+            }
+        }));
+    }
+    state.telegram.notify_settings_changed();
+
+    let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while (tg_state.sent_messages.lock().len() < 2 || tg_state.sent_documents.lock().is_empty())
+        && std::time::Instant::now() < deadline2
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    }
+
+    let msgs = tg_state.sent_messages.lock().clone();
+    assert!(
+        msgs.iter()
+            .any(|(cid, t)| cid == "-1001234567890" && t.contains("仅允许管理员在<b>与机器人私聊</b>中使用")),
+        "expected group /backup refusal warning, got: {msgs:?}"
+    );
+    let docs = tg_state.sent_documents.lock().clone();
+    assert_eq!(docs.len(), 1, "expected strictly 1 private DM backup upload");
+    assert!(docs[0].contains("name=\"chat_id\"\r\n\r\n10001\r\n"));
+    assert!(!docs[0].contains("name=\"chat_id\"\r\n\r\n-1001234567890"));
 
     tg_srv.abort();
     Ok(())

@@ -1113,6 +1113,7 @@ url_encode_pg_component() {
 }
 
 PG_CREATED_CRED_NOTE=""
+PG_EXISTING_PANEL_DATA=0
 
 diagnose_pg_connect_error() {
   local err_msg="$1"
@@ -1168,64 +1169,118 @@ setup_local_postgresql() {
 
   local def_pg_db="${PG_DB:-shoesui}"
   local def_pg_user="${PG_USER:-shoesui}"
-  local def_pg_pass="${PG_PASS:-$(rand_str 16)}"
 
-  local pg_db pg_user pg_pass
-  pg_db="$(prompt_tty "PostgreSQL 数据库名 [回车默认 ${def_pg_db}]: " "$def_pg_db")"
-  pg_user="$(prompt_tty "PostgreSQL 用户名 [回车默认 ${def_pg_user}]: " "$def_pg_user")"
-  pg_pass="$(prompt_tty "PostgreSQL 密码 [回车随机生成 ${def_pg_pass}]: " "$def_pg_pass")"
+  while true; do
+    local pg_db pg_user pg_pass role_exists=0 db_exists=0 reuse_existing=0
+    pg_db="$(prompt_tty "PostgreSQL 数据库名 [回车默认 ${def_pg_db}]: " "$def_pg_db")"
+    pg_user="$(prompt_tty "PostgreSQL 用户名 [回车默认 ${def_pg_user}]: " "$def_pg_user")"
 
-  if [[ ! "$pg_db" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
-    echo -e "${YELLOW}数据库名仅支持字母/数字/下划线，已回退为 ${def_pg_db}${NC}"
-    pg_db="$def_pg_db"
-  fi
-  if [[ ! "$pg_user" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
-    echo -e "${YELLOW}用户名仅支持字母/数字/下划线，已回退为 ${def_pg_user}${NC}"
-    pg_user="$def_pg_user"
-  fi
-  if [[ -z "$pg_pass" ]]; then
-    pg_pass="$def_pg_pass"
-  fi
+    if [[ ! "$pg_db" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
+      echo -e "${YELLOW}数据库名仅支持字母/数字/下划线，已回退为 ${def_pg_db}${NC}"
+      pg_db="$def_pg_db"
+    fi
+    if [[ ! "$pg_user" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
+      echo -e "${YELLOW}用户名仅支持字母/数字/下划线，已回退为 ${def_pg_user}${NC}"
+      pg_user="$def_pg_user"
+    fi
 
-  local pg_pass_sql="${pg_pass//\'/\'\'}"
-  echo -e "${CYAN}>>> 正在初始化 PostgreSQL 角色 (${pg_user}) 与数据库 (${pg_db})...${NC}"
-  su - postgres -c "psql -v ON_ERROR_STOP=1" <<SQL >/dev/null
+    if su - postgres -c "psql -tAc \"SELECT 1 FROM pg_roles WHERE rolname='${pg_user}'\"" | grep -qx 1; then
+      role_exists=1
+    fi
+    if su - postgres -c "psql -tAc \"SELECT 1 FROM pg_database WHERE datname='${pg_db}'\"" | grep -qx 1; then
+      db_exists=1
+    fi
+
+    if [[ $role_exists -eq 1 || $db_exists -eq 1 ]]; then
+      echo ""
+      echo -e "${YELLOW}>>> 检测到重名对象，已暂停自动创建以避免影响其他服务：${NC}"
+      [[ $role_exists -eq 1 ]] && echo -e "    • 角色/用户 ${YELLOW}${pg_user}${NC} 已存在（不会修改其密码或权限）"
+      [[ $db_exists -eq 1 ]] && echo -e "    • 数据库    ${YELLOW}${pg_db}${NC} 已存在（不会修改其所有者或 schema 权限）"
+      if [[ -n "${NONINTERACTIVE:-}" || ! -t 1 ]]; then
+        echo -e "${RED}>>> 非交互模式下遇到已有角色/数据库，已安全中止自动建库。请更换 PG_DB/PG_USER 或使用 DB_URL 连接。${NC}" >&2
+        return 1
+      fi
+      echo "  1) 换一个全新的数据库名/用户名重新创建（推荐，完全隔离）"
+      echo "  2) 复用已有对象（仅校验现有密码与权限，绝不执行 ALTER ROLE / ALTER DATABASE OWNER）"
+      echo "  3) 取消"
+      local conflict_c
+      conflict_c="$(prompt_tty "请选择 [1-3，回车默认 1]: " "1")"
+      if [[ "$conflict_c" == "1" ]]; then
+        continue
+      elif [[ "$conflict_c" == "2" ]]; then
+        reuse_existing=1
+      else
+        return 1
+      fi
+    fi
+
+    if [[ $reuse_existing -eq 1 ]]; then
+      pg_pass="$(prompt_tty "请输入已有 PostgreSQL 用户 ${pg_user} 的密码: " "${PG_PASS:-}")"
+      if [[ $db_exists -eq 0 ]]; then
+        echo -e "${CYAN}>>> 正在创建新数据库 (${pg_db})，所有者设为已有角色 (${pg_user})...${NC}"
+        su - postgres -c "psql -v ON_ERROR_STOP=1 -c \"CREATE DATABASE \\\"${pg_db}\\\" OWNER \\\"${pg_user}\\\";\"" >/dev/null
+        su - postgres -c "psql -d \"${pg_db}\" -v ON_ERROR_STOP=1 -c \"GRANT ALL ON SCHEMA public TO \\\"${pg_user}\\\";\"" >/dev/null
+      fi
+    else
+      local def_pg_pass="${PG_PASS:-$(rand_str 16)}"
+      pg_pass="$(prompt_tty "PostgreSQL 密码 [回车随机生成 ${def_pg_pass}]: " "$def_pg_pass")"
+      if [[ -z "$pg_pass" ]]; then
+        pg_pass="$def_pg_pass"
+      fi
+      local pg_pass_sql="${pg_pass//\'/\'\'}"
+      echo -e "${CYAN}>>> 正在创建全新 PostgreSQL 角色 (${pg_user}) 与数据库 (${pg_db})...${NC}"
+      su - postgres -c "psql -v ON_ERROR_STOP=1" <<SQL >/dev/null
 DO \$shoes_init\$
 BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${pg_user}') THEN
-    EXECUTE format('CREATE ROLE %I WITH LOGIN PASSWORD %L', '${pg_user}', '${pg_pass_sql}');
-  ELSE
-    EXECUTE format('ALTER ROLE %I WITH LOGIN PASSWORD %L', '${pg_user}', '${pg_pass_sql}');
-  END IF;
+  EXECUTE format('CREATE ROLE %I WITH LOGIN PASSWORD %L', '${pg_user}', '${pg_pass_sql}');
 END
 \$shoes_init\$;
 SQL
-  if ! su - postgres -c "psql -tAc \"SELECT 1 FROM pg_database WHERE datname='${pg_db}'\"" | grep -qx 1; then
-    su - postgres -c "psql -v ON_ERROR_STOP=1 -c \"CREATE DATABASE \\\"${pg_db}\\\" OWNER \\\"${pg_user}\\\";\"" >/dev/null
-  fi
-  su - postgres -c "psql -d \"${pg_db}\" -v ON_ERROR_STOP=1 -c \"GRANT ALL ON SCHEMA public TO \\\"${pg_user}\\\"; ALTER DATABASE \\\"${pg_db}\\\" OWNER TO \\\"${pg_user}\\\";\"" >/dev/null
+      su - postgres -c "psql -v ON_ERROR_STOP=1 -c \"CREATE DATABASE \\\"${pg_db}\\\" OWNER \\\"${pg_user}\\\";\"" >/dev/null
+      su - postgres -c "psql -d \"${pg_db}\" -v ON_ERROR_STOP=1 -c \"GRANT ALL ON SCHEMA public TO \\\"${pg_user}\\\";\"" >/dev/null
+    fi
 
-  local enc_user enc_pass pg_url
-  enc_user="$(url_encode_pg_component "$pg_user")"
-  enc_pass="$(url_encode_pg_component "$pg_pass")"
-  pg_url="postgres://${enc_user}:${enc_pass}@127.0.0.1:5432/${pg_db}"
+    local enc_user enc_pass pg_url
+    enc_user="$(url_encode_pg_component "$pg_user")"
+    enc_pass="$(url_encode_pg_component "$pg_pass")"
+    if [[ -n "$pg_pass" ]]; then
+      pg_url="postgres://${enc_user}:${enc_pass}@127.0.0.1:5432/${pg_db}"
+    else
+      pg_url="postgres://${enc_user}@127.0.0.1:5432/${pg_db}"
+    fi
 
-  local pg_err=""
-  if pg_err="$("$PANEL_BIN" db use-postgres --url "$pg_url" --data-dir "$DATA_DIR" 2>&1)"; then
-    PG_CREATED_CRED_NOTE="用户: ${pg_user} | 库名: ${pg_db} | 密码: ${pg_pass} (已写入 ${DATA_DIR}/database.json，权限 0600)"
-    echo -e "${GREEN}>>> 本机 PostgreSQL 初始化完成！数据库: ${pg_db}，用户: ${pg_user}${NC}"
-    return 0
-  else
-    diagnose_pg_connect_error "$pg_err"
-    return 1
-  fi
+    local pg_out=""
+    if pg_out="$("$PANEL_BIN" db use-postgres --url "$pg_url" --data-dir "$DATA_DIR" 2>&1)"; then
+      if grep -q "Existing data: YES" <<< "$pg_out"; then
+        PG_EXISTING_PANEL_DATA=1
+      fi
+      if [[ $reuse_existing -eq 0 ]]; then
+        PG_CREATED_CRED_NOTE="用户: ${pg_user} | 库名: ${pg_db} | 密码: ${pg_pass} (已写入 ${DATA_DIR}/database.json，权限 0600)"
+      fi
+      echo -e "${GREEN}>>> 本机 PostgreSQL 配置与连接校验通过！数据库: ${pg_db}，用户: ${pg_user}${NC}"
+      return 0
+    else
+      diagnose_pg_connect_error "$pg_out"
+      if [[ $reuse_existing -eq 1 && -z "${NONINTERACTIVE:-}" && -t 1 ]]; then
+        local retry_local
+        retry_local="$(prompt_tty "是否重新输入或更换库名/用户名？[Y/n]: " "Y")"
+        [[ "$retry_local" =~ ^[Yy]$ ]] && continue
+      fi
+      return 1
+    fi
+  done
 }
 
 configure_database_fresh() {
   local pref="${DB_DRIVER:-}"
   if [[ -n "${DB_URL:-}" ]]; then
     echo -e "${CYAN}>>> 检测到环境变量 DB_URL，正在配置数据库后端...${NC}"
-    "$PANEL_BIN" db use-postgres --url "$DB_URL" --data-dir "$DATA_DIR"
+    local env_pg_out=""
+    env_pg_out="$("$PANEL_BIN" db use-postgres --url "$DB_URL" --data-dir "$DATA_DIR" 2>&1)"
+    echo "$env_pg_out"
+    if grep -q "Existing data: YES" <<< "$env_pg_out"; then
+      PG_EXISTING_PANEL_DATA=1
+    fi
     return 0
   fi
 
@@ -1313,13 +1368,18 @@ configure_database_fresh() {
       fi
     fi
 
-    local pg_err=""
-    if pg_err="$("$PANEL_BIN" db use-postgres --url "$raw_url" --data-dir "$DATA_DIR" 2>&1)"; then
-      echo -e "${GREEN}>>> PostgreSQL 连接测试通过并已初始化全部 14 张表！${NC}"
+    local pg_out=""
+    if pg_out="$("$PANEL_BIN" db use-postgres --url "$raw_url" --data-dir "$DATA_DIR" 2>&1)"; then
+      if grep -q "Existing data: YES" <<< "$pg_out"; then
+        PG_EXISTING_PANEL_DATA=1
+        echo -e "${GREEN}>>> PostgreSQL 连接测试通过！检测到目标库中已包含 shoes-panel 历史数据。${NC}"
+      else
+        echo -e "${GREEN}>>> PostgreSQL 连接测试通过并已初始化全部 14 张表！${NC}"
+      fi
       return 0
     fi
 
-    diagnose_pg_connect_error "$pg_err"
+    diagnose_pg_connect_error "$pg_out"
     if [[ -n "${NONINTERACTIVE:-}" || ! -t 1 ]]; then
       echo -e "${YELLOW}>>> 非交互模式下连接失败，已回退使用默认 SQLite。${NC}"
       return 0
@@ -1401,7 +1461,13 @@ configure_and_start() {
 
   if [[ $is_fresh -eq 1 ]]; then
     configure_database_fresh
+    if [[ $PG_EXISTING_PANEL_DATA -eq 1 ]]; then
+      is_fresh=0
+      echo -e "${GREEN}>>> 检测到目标 PostgreSQL 已包含面板数据，将完整保留原有管理员凭据与面板设置（跳过初始化重置）。${NC}"
+    fi
+  fi
 
+  if [[ $is_fresh -eq 1 ]]; then
     local def_port="${PANEL_PORT:-54321}"
     if is_port_in_use "$def_port"; then
       def_port="$((RANDOM % 30000 + 20000))"

@@ -649,6 +649,8 @@ export default {
     tgBotSection: 'Telegram 主动安全告警与交互式运维机器人',
     tgInteractiveEnable: '开启交互式 Telegram 运维机器人 (长轮询免公网端口)',
     tgInteractiveHint: '支持 /status、/cluster、/inbounds、/find、/sub、/reload_shoes、/restart_shoes、/backup、/id',
+    tgAdminUserIds: '管理员 User ID 白名单（用于交互式指令授权）',
+    tgAdminUserIdsHint: '仅填写允许执行管理指令的个人 Telegram User ID（正整数，可用逗号分隔；向机器人发送 /id 查看）。留空时仅继承上方 Chat ID 中的私聊个人 ID，告警群组（负数 ID）成员绝不会自动获得管理/备份权限；/backup 仅限私聊。',
     tgPublicSubQuery: '允许普通用户私聊机器人发送 /sub <订阅Token或UUID> 自助查流量',
     tgApiBaseUrl: '自定义 Telegram API 反代地址 (可选)',
     tgAlertsLabel: '主动推送告警事件（发往上方管理员 Chat ID）：',

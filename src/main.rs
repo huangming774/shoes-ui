@@ -33,8 +33,8 @@ use crate::db::{validated_base_path, Database};
 use crate::monitor::RuntimeMonitor;
 use crate::process::ShoesProcessManager;
 use crate::sql_backend::{
-    db_config_path, mask_db_url, parse_db_url_to_config, resolve_db_config, save_db_config,
-    DbConfig, DbKind,
+    db_config_path, mask_db_url, parse_db_url_to_config, pg_urls_same_target, resolve_db_config,
+    save_db_config, DbConfig, DbKind,
 };
 use crate::state::AppState;
 
@@ -130,18 +130,33 @@ fn run_db_cli(data_dir: &PathBuf, cli_db_url: Option<&str>, args: &[String]) -> 
     match action {
         "status" => {
             let cfg = resolve_db_config(data_dir, cli_db_url)?;
+            let kind = cfg.kind()?;
             let cfg_file = db_config_path(data_dir);
-            let db = Database::open_with_config(data_dir, &cfg)?;
-            let totals = db.inbound_totals()?;
             println!("==========================================");
             println!("shoes-panel database status:");
             println!(
                 "  Engine       : {}",
-                match db.kind() {
+                match kind {
                     DbKind::Sqlite => "SQLite (default)",
                     DbKind::Postgres => "PostgreSQL",
                 }
             );
+            if kind == DbKind::Sqlite && !data_dir.join("panel.db").is_file() {
+                println!(
+                    "  Target       : {}",
+                    data_dir.join("panel.db").to_string_lossy().replace('\\', "/")
+                );
+                println!(
+                    "  Config file  : {} ({})",
+                    cfg_file.display(),
+                    if cfg_file.is_file() { "present" } else { "default sqlite" }
+                );
+                println!("  Connectivity : Not initialized yet (panel.db will be created on first start)");
+                println!("==========================================");
+                return Ok(());
+            }
+            let db = Database::open_readonly_with_config(data_dir, &cfg)?;
+            let totals = db.inbound_totals()?;
             println!("  Target       : {}", db.display_target());
             println!(
                 "  Config file  : {} ({})",
@@ -162,47 +177,86 @@ fn run_db_cli(data_dir: &PathBuf, cli_db_url: Option<&str>, args: &[String]) -> 
                 )
             })?;
             let cfg = parse_db_url_to_config(&raw_url)?;
-            if !cfg.is_postgres() {
+            if cfg.kind()? != DbKind::Postgres {
                 anyhow::bail!("Expected a PostgreSQL URL (postgres://... or postgresql://...)");
             }
+            let prev_cfg = resolve_db_config(data_dir, None)?;
+            let prev_kind = prev_cfg.kind()?;
+
+            let had_existing_data = Database::has_existing_panel_data_postgres(&cfg.url)?;
             let pg_db = Database::open_postgres(&cfg.url, data_dir)?;
             if migrate {
-                let sqlite_path = data_dir.join("panel.db");
-                if sqlite_path.is_file() {
-                    let sqlite_db = Database::open(&sqlite_path, data_dir)?;
-                    let snapshot = sqlite_db.backup_snapshot()?;
-                    let pre = pg_db.restore_from_bytes(&snapshot)?;
-                    let totals = pg_db.inbound_totals()?;
-                    println!(
-                        "✓ Migrated existing SQLite data to PostgreSQL ({} inbounds, {} clients; safety backup: backups/{})",
-                        totals.inbounds_total, totals.clients_total, pre
-                    );
-                } else {
-                    println!("Note: {} not found; initialized fresh PostgreSQL schema.", sqlite_path.display());
+                match prev_kind {
+                    DbKind::Postgres if pg_urls_same_target(&prev_cfg.url, &cfg.url) => {
+                        println!(
+                            "Note: PostgreSQL target {} is already active; skipped redundant migration.",
+                            mask_db_url(&cfg.url)
+                        );
+                    }
+                    DbKind::Postgres => {
+                        let prev_pg = Database::open_readonly_with_config(data_dir, &prev_cfg)?;
+                        let snapshot = prev_pg.backup_snapshot()?;
+                        let pre = pg_db.restore_from_bytes(&snapshot)?;
+                        let totals = pg_db.inbound_totals()?;
+                        println!(
+                            "✓ Migrated existing PostgreSQL data to new PostgreSQL target ({} inbounds, {} clients; safety backup: backups/{})",
+                            totals.inbounds_total, totals.clients_total, pre
+                        );
+                    }
+                    DbKind::Sqlite => {
+                        let sqlite_path = data_dir.join("panel.db");
+                        if sqlite_path.is_file() {
+                            let sqlite_db = Database::open(&sqlite_path, data_dir)?;
+                            let snapshot = sqlite_db.backup_snapshot()?;
+                            let pre = pg_db.restore_from_bytes(&snapshot)?;
+                            let totals = pg_db.inbound_totals()?;
+                            println!(
+                                "✓ Migrated existing SQLite data to PostgreSQL ({} inbounds, {} clients; safety backup: backups/{})",
+                                totals.inbounds_total, totals.clients_total, pre
+                            );
+                        } else {
+                            println!(
+                                "Note: {} not found; initialized fresh PostgreSQL schema.",
+                                sqlite_path.display()
+                            );
+                        }
+                    }
                 }
             }
             save_db_config(data_dir, &cfg)?;
             println!("==========================================");
             println!("✓ Switched shoes-panel database backend to PostgreSQL!");
             println!("  Target       : {}", mask_db_url(&cfg.url));
+            println!(
+                "  Existing data: {}",
+                if had_existing_data { "YES" } else { "NO" }
+            );
             println!("  Config saved : {}", db_config_path(data_dir).display());
             println!("  Note         : Restart shoes-panel service to apply.");
             println!("==========================================");
             Ok(())
         }
         "use-sqlite" | "sqlite" => {
-            let prev_cfg = resolve_db_config(data_dir, cli_db_url).unwrap_or_default();
+            let prev_cfg = resolve_db_config(data_dir, cli_db_url)?;
+            let prev_kind = prev_cfg.kind()?;
             let sqlite_path = data_dir.join("panel.db");
             let sqlite_db = Database::open(&sqlite_path, data_dir)?;
-            if migrate && prev_cfg.is_postgres() {
-                let pg_db = Database::open_postgres(&prev_cfg.url, data_dir)?;
-                let snapshot = pg_db.backup_snapshot()?;
-                let pre = sqlite_db.restore_from_bytes(&snapshot)?;
-                let totals = sqlite_db.inbound_totals()?;
-                println!(
-                    "✓ Migrated existing PostgreSQL data to SQLite ({} inbounds, {} clients; safety backup: backups/{})",
-                    totals.inbounds_total, totals.clients_total, pre
-                );
+            if migrate {
+                match prev_kind {
+                    DbKind::Postgres => {
+                        let pg_db = Database::open_readonly_with_config(data_dir, &prev_cfg)?;
+                        let snapshot = pg_db.backup_snapshot()?;
+                        let pre = sqlite_db.restore_from_bytes(&snapshot)?;
+                        let totals = sqlite_db.inbound_totals()?;
+                        println!(
+                            "✓ Migrated existing PostgreSQL data to SQLite ({} inbounds, {} clients; safety backup: backups/{})",
+                            totals.inbounds_total, totals.clients_total, pre
+                        );
+                    }
+                    DbKind::Sqlite => {
+                        println!("Note: SQLite is already active; skipped redundant migration.");
+                    }
+                }
             }
             save_db_config(data_dir, &DbConfig::sqlite())?;
             println!("==========================================");
@@ -569,17 +623,22 @@ async fn main() -> Result<()> {
     }
 
     let db_cfg = resolve_db_config(&data_dir, db_url_arg.as_deref())?;
+    if subcmd == "backup" {
+        let db = Database::open_readonly_with_config(&data_dir, &db_cfg)?;
+        let (entry, full_path) = ops_util::create_local_backup_file(&db, "cli", None)?;
+        println!(
+            "Backup saved: {} ({} bytes)",
+            full_path.display(),
+            entry.size_bytes
+        );
+        return Ok(());
+    }
+
     let db = Arc::new(Database::open_with_config(&data_dir, &db_cfg)?);
 
     match subcmd.as_str() {
         "cert" => {
             run_cert_cli(&db, &args).await?;
-            return Ok(());
-        }
-        "backup" => {
-            let (entry, _) = ops_util::create_local_backup(&db, "cli", None)?;
-            let full_path = ops_util::backups_dir(&db.data_dir).join(&entry.filename);
-            println!("Backup saved: {} ({} bytes)", full_path.display(), entry.size_bytes);
             return Ok(());
         }
         "restore" => {
@@ -5122,6 +5181,132 @@ mod tests {
         assert!(db.get_inbound(ids[1])?.is_none());
 
         Ok(())
+    }
+
+    #[test]
+    fn db_cli_rejects_corrupt_config_and_invalid_driver() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let data_dir = dir.path().to_path_buf();
+        let cfg_path = db_config_path(&data_dir);
+
+        // 1. Corrupt JSON in database.json must fail BOTH `db status` AND `db use-sqlite --migrate`
+        //    without silently overwriting database.json!
+        std::fs::write(&cfg_path, "{broken json")?;
+        assert!(run_db_cli(&data_dir, None, &["status".to_string()]).is_err());
+        assert!(run_db_cli(
+            &data_dir,
+            None,
+            &["use-sqlite".to_string(), "--migrate".to_string()]
+        )
+        .is_err());
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path)?,
+            "{broken json",
+            "corrupt database.json must NOT be overwritten on error"
+        );
+
+        // 2. Misspelled driver ("postgress") must fail BOTH `db status` AND `db use-sqlite --migrate`
+        let bad_driver = r#"{"driver":"postgress","url":"postgres://postgres:123@127.0.0.1:5432/shoesui"}"#;
+        std::fs::write(&cfg_path, bad_driver)?;
+        assert!(run_db_cli(&data_dir, None, &["status".to_string()]).is_err());
+        assert!(run_db_cli(
+            &data_dir,
+            None,
+            &["use-sqlite".to_string(), "--migrate".to_string()]
+        )
+        .is_err());
+        assert_eq!(std::fs::read_to_string(&cfg_path)?, bad_driver);
+
+        // 3. Clean SQLite directory: `db status` works without creating panel.db
+        std::fs::remove_file(&cfg_path)?;
+        run_db_cli(&data_dir, None, &["status".to_string()])?;
+        assert!(!data_dir.join("panel.db").exists());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore]
+    fn postgres_cli_duplicate_migration_preserves_live_pg() -> anyhow::Result<()> {
+        let base_url = std::env::var("TEST_POSTGRES_URL")
+            .unwrap_or_else(|_| "postgres://postgres:123@127.0.0.1:5432/postgres".to_string());
+        let mut admin_parsed = url::Url::parse(&base_url)?;
+        admin_parsed.set_path("/postgres");
+        let admin_url = admin_parsed.to_string();
+        let db_name = format!(
+            "shoes_panel_cli_test_{}",
+            crypto_util::generate_random_alnum(8).to_ascii_lowercase()
+        );
+        let admin = crate::sql_backend::SqlBackend::open_postgres(&admin_url)?;
+        admin.execute_batch(&format!("CREATE DATABASE \"{db_name}\";"))?;
+        let mut target_parsed = admin_parsed;
+        target_parsed.set_path(&format!("/{db_name}"));
+        let target_url = target_parsed.to_string();
+
+        let result: anyhow::Result<()> = (|| {
+            let dir = tempfile::tempdir()?;
+            let data_dir = dir.path().to_path_buf();
+
+            // Create initial SQLite DB with old.example
+            {
+                let sqlite_db = Database::open(&data_dir.join("panel.db"), &data_dir)?;
+                sqlite_db.set_setting_kv("public_host", "old.example")?;
+            }
+
+            // First migration SQLite -> PG copies old.example into PG
+            run_db_cli(
+                &data_dir,
+                None,
+                &[
+                    "use-postgres".to_string(),
+                    "--url".to_string(),
+                    target_url.clone(),
+                    "--migrate".to_string(),
+                ],
+            )?;
+            let pg_db = Database::open_postgres(&target_url, &data_dir)?;
+            assert_eq!(pg_db.get_settings()?.public_host, "old.example");
+
+            // Update live PG to fresh.example (while stale panel.db still has old.example!)
+            pg_db.set_setting_kv("public_host", "fresh.example")?;
+            drop(pg_db);
+
+            // Re-running the EXACT same `use-postgres --migrate` MUST NOT overwrite fresh.example!
+            run_db_cli(
+                &data_dir,
+                None,
+                &[
+                    "use-postgres".to_string(),
+                    "--url".to_string(),
+                    target_url.clone(),
+                    "--migrate".to_string(),
+                ],
+            )?;
+            let pg_after = Database::open_postgres(&target_url, &data_dir)?;
+            assert_eq!(
+                pg_after.get_settings()?.public_host,
+                "fresh.example",
+                "duplicate use-postgres --migrate must NEVER overwrite live PG with stale panel.db"
+            );
+            drop(pg_after);
+
+            // Now migrate PG -> SQLite via `use-sqlite --migrate` and verify fresh.example arrives in SQLite!
+            run_db_cli(
+                &data_dir,
+                None,
+                &["use-sqlite".to_string(), "--migrate".to_string()],
+            )?;
+            let sqlite_after = Database::open(&data_dir.join("panel.db"), &data_dir)?;
+            assert_eq!(sqlite_after.get_settings()?.public_host, "fresh.example");
+            Ok(())
+        })();
+
+        // Always drop our isolated temporary PG test DB
+        let _ = admin.execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = ?1 AND pid <> pg_backend_pid()",
+            sql_params![db_name.clone()],
+        );
+        let _ = admin.execute_batch(&format!("DROP DATABASE IF EXISTS \"{db_name}\";"));
+        result
     }
 
     #[tokio::test]

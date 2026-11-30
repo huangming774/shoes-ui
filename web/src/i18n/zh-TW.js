@@ -649,6 +649,8 @@ export default {
     tgBotSection: 'Telegram 主動安全告警與互動式維運機器人',
     tgInteractiveEnable: '開啟互動式 Telegram 維運機器人 (長輪詢免公網連接埠)',
     tgInteractiveHint: '支援 /status、/cluster、/inbounds、/find、/sub、/reload_shoes、/restart_shoes、/backup、/id',
+    tgAdminUserIds: '管理員 User ID 白名單（用於互動指令授權）',
+    tgAdminUserIdsHint: '僅填寫允許執行管理指令的個人 Telegram User ID（正整數，逗號分隔；傳送 /id 查看）。留空時僅繼承上方 Chat ID 中的私訊個人 ID，告警群組（負數 ID）成員絕不會自動取得管理/備份權限；/backup 僅限私訊。',
     tgPublicSubQuery: '允許一般使用者私訊機器人傳送 /sub <訂閱Token或UUID> 自助查流量',
     tgApiBaseUrl: '自訂 Telegram API 反代位址 (選填)',
     tgAlertsLabel: '主動推播告警事件（發往上方管理員 Chat ID）：',

@@ -63,12 +63,38 @@ struct TgUpdate {
 struct TgMessage {
     chat: TgChat,
     #[serde(default)]
+    from: Option<TgUser>,
+    #[serde(default)]
     text: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TgUser {
+    id: i64,
 }
 
 #[derive(Debug, Deserialize)]
 struct TgChat {
     id: i64,
+    #[serde(default, rename = "type")]
+    chat_type: String,
+}
+
+/// Resolves the set of Telegram numeric **User IDs** authorized to invoke admin bot commands.
+/// - If `tg_bot.admin_user_ids` is configured, uses ONLY positive numeric IDs from it.
+/// - Otherwise falls back ONLY to positive numeric IDs in `tg_chat_id` (private user DMs),
+///   strictly excluding negative group/supergroup/channel IDs so alert-group members NEVER
+///   inherit admin or `/backup` privileges.
+pub fn resolve_admin_user_ids(settings: &PanelSettings) -> HashSet<String> {
+    let source = if !settings.tg_bot.admin_user_ids.trim().is_empty() {
+        settings.tg_bot.admin_user_ids.as_str()
+    } else {
+        settings.tg_chat_id.as_str()
+    };
+    parse_chat_ids(source)
+        .into_iter()
+        .filter(|id| id.parse::<i64>().is_ok_and(|v| v > 0))
+        .collect()
 }
 
 pub fn parse_chat_ids(csv: &str) -> Vec<String> {
@@ -766,10 +792,9 @@ impl TelegramService {
                     continue;
                 }
 
-                // Re-read fresh settings before handling updates in case admin Chat IDs changed
+                // Re-read fresh settings before handling updates in case admin User IDs changed
                 let fresh_settings = svc.db.get_settings().unwrap_or(settings);
-                let admin_ids: HashSet<String> =
-                    parse_chat_ids(&fresh_settings.tg_chat_id).into_iter().collect();
+                let admin_user_ids = resolve_admin_user_ids(&fresh_settings);
 
                 for upd in parsed.result {
                     if upd.update_id >= offset {
@@ -783,10 +808,29 @@ impl TelegramService {
                         continue;
                     };
                     let chat_id_str = msg.chat.id.to_string();
-                    let is_admin = admin_ids.contains(&chat_id_str);
+                    let is_group_chat = msg.chat.id < 0
+                        || matches!(
+                            msg.chat.chat_type.as_str(),
+                            "group" | "supergroup" | "channel"
+                        );
+                    let sender_id = msg
+                        .from
+                        .as_ref()
+                        .map(|u| u.id.to_string())
+                        .or_else(|| (!is_group_chat).then(|| chat_id_str.clone()));
+                    let is_admin = sender_id
+                        .as_deref()
+                        .is_some_and(|sid| admin_user_ids.contains(sid));
 
                     if let Some(reply) = svc
-                        .handle_bot_command(&fresh_settings, &chat_id_str, is_admin, text)
+                        .handle_bot_command(
+                            &fresh_settings,
+                            &chat_id_str,
+                            sender_id.as_deref(),
+                            is_group_chat,
+                            is_admin,
+                            text,
+                        )
                         .await
                     {
                         let _ = svc
@@ -807,6 +851,8 @@ impl TelegramService {
         &self,
         settings: &PanelSettings,
         chat_id: &str,
+        sender_id: Option<&str>,
+        is_group_chat: bool,
         is_admin: bool,
         raw_text: &str,
     ) -> Option<String> {
@@ -822,11 +868,15 @@ impl TelegramService {
             .unwrap_or(cmd_raw)
             .to_ascii_lowercase();
 
-        // `/id` is always safe and helps admins obtain their Chat ID during initial setup
+        // `/id` is always safe and helps admins obtain both Chat ID (for alerts) and User ID (for admin commands)
         if cmd == "/id" {
+            let user_line = sender_id
+                .map(|uid| format!("\n👤 <b>Telegram User ID</b>: <code>{}</code>", esc_html(uid)))
+                .unwrap_or_default();
             return Some(format!(
-                "🆔 <b>Telegram Chat ID</b>: <code>{}</code>\n权限状态：{}",
+                "🆔 <b>Telegram Chat ID</b>: <code>{}</code>{}\n权限状态：{}",
                 esc_html(chat_id),
+                user_line,
                 if is_admin {
                     "✅ 已授权管理员"
                 } else {
@@ -888,6 +938,12 @@ impl TelegramService {
                 )),
             },
             "/backup" => {
+                if is_group_chat {
+                    return Some(
+                        "⚠️ <b>安全限制</b>：出于数据安全考虑，<code>/backup</code> 仅允许管理员在<b>与机器人私聊</b>中使用，禁止将整库备份发送到群组或频道。"
+                            .to_string(),
+                    );
+                }
                 let retain = settings.auto_backup_retain_count.clamp(1, 100) as usize;
                 let db = self.db.clone();
                 let backup_res =
@@ -944,8 +1000,8 @@ impl TelegramService {
              • <code>/sub [token]</code> — 查看订阅列表或查询指定订阅/UUID 用量\n\
              • <code>/reload_shoes</code> — 热重载 Shoes 配置文件\n\
              • <code>/restart_shoes</code> — 重启 Shoes 核心进程\n\
-             • <code>/backup</code> — 立即备份 SQLite 数据库并发送到当前会话\n\
-             • <code>/id</code> — 查看当前会话 Chat ID",
+             • <code>/backup</code> — 立即备份数据库并发送到私聊会话（仅限私聊）\n\
+             • <code>/id</code> — 查看当前会话 Chat ID 与发送者 User ID",
             esc_html(&host)
         )
     }
@@ -1203,34 +1259,20 @@ impl TelegramService {
 
     fn build_public_usage_reply(&self, query: &str) -> String {
         let q = query.trim();
-        let inbounds = self.db.list_inbounds().unwrap_or_default();
 
-        // 1. Exact Subscription Token match
+        // 1. Exact Subscription Token match (indexed lookup + single SQL aggregate, no list_inbounds())
         if let Ok(Some(sub)) = self.db.find_subscription_by_token(q) {
             let match_all = sub.sub_id.eq_ignore_ascii_case("all") || sub.sub_id == "*";
-            let mut up = 0u64;
-            let mut down = 0u64;
-            let mut total_quota = 0u64;
-            let mut min_expiry: i64 = 0;
-            let mut matched_nodes = 0usize;
+            let local = self
+                .db
+                .local_subscription_usage(&sub.sub_id)
+                .unwrap_or_default();
+            let mut up = local.up_bytes;
+            let mut down = local.down_bytes;
+            let mut total_quota = local.total_quota_bytes;
+            let min_expiry = local.min_expiry_ms;
+            let mut matched_nodes = local.matched_nodes;
 
-            for ib in inbounds.iter().filter(|i| i.enable && i.protocol != "portforward") {
-                let has_client = ib
-                    .clients
-                    .iter()
-                    .any(|c| c.enable && (match_all || c.sub_id.trim() == sub.sub_id.trim()));
-                if has_client {
-                    matched_nodes += 1;
-                    up = up.saturating_add(ib.up_bytes.max(0) as u64);
-                    down = down.saturating_add(ib.down_bytes.max(0) as u64);
-                    if ib.total_quota_bytes > 0 {
-                        total_quota = total_quota.saturating_add(ib.total_quota_bytes as u64);
-                    }
-                    if ib.expiry_time > 0 && (min_expiry == 0 || ib.expiry_time < min_expiry) {
-                        min_expiry = ib.expiry_time;
-                    }
-                }
-            }
             if sub.include_cluster {
                 let snaps = self.cluster.get_snapshots();
                 if let Ok(rnodes) = self.db.list_cluster_nodes() {
@@ -1290,55 +1332,33 @@ impl TelegramService {
             );
         }
 
-        // 2. Exact Client UUID or Password (>= 8 chars) match
-        if q.len() >= 8 {
-            for ib in &inbounds {
-                for c in &ib.clients {
-                    let matched = (!c.uuid.trim().is_empty()
-                        && c.uuid.trim().eq_ignore_ascii_case(q))
-                        || (!c.password.trim().is_empty() && c.password.trim() == q);
-                    if matched {
-                        let used = (ib.up_bytes.max(0) as u64)
-                            .saturating_add(ib.down_bytes.max(0) as u64);
-                        let quota_bytes = if c.total_quota_bytes > 0 {
-                            c.total_quota_bytes as u64
-                        } else if ib.total_quota_bytes > 0 {
-                            ib.total_quota_bytes as u64
-                        } else {
-                            0
-                        };
-                        let expiry_ms = if c.expiry_time > 0 {
-                            c.expiry_time
-                        } else {
-                            ib.expiry_time
-                        };
-                        let quota_str = if quota_bytes > 0 {
-                            format!(
-                                "{} / {} (剩余 {})",
-                                format_bytes(used),
-                                format_bytes(quota_bytes),
-                                format_bytes(quota_bytes.saturating_sub(used))
-                            )
-                        } else {
-                            format!("{} (不限额)", format_bytes(used))
-                        };
-                        return format!(
-                            "👤 <b>节点用量查询</b> — <b>{}</b>\n\
-                             • 状态：{}\n\
-                             • 已用流量：<code>{}</code>\n\
-                             • 到期时间：<code>{}</code>",
-                            esc_html(&c.name),
-                            if ib.enable && c.enable {
-                                "🟢 正常启用"
-                            } else {
-                                "🔴 已停用"
-                            },
-                            quota_str,
-                            esc_html(&format_expiry_ms(expiry_ms))
-                        );
-                    }
-                }
-            }
+        // 2. Exact Client UUID or Password (>= 8 chars) point-lookup via partial indexes
+        if let Ok(Some(client)) = self.db.find_client_usage_by_credential(q) {
+            let used = client.up_bytes.saturating_add(client.down_bytes);
+            let quota_str = if client.quota_bytes > 0 {
+                format!(
+                    "{} / {} (剩余 {})",
+                    format_bytes(used),
+                    format_bytes(client.quota_bytes),
+                    format_bytes(client.quota_bytes.saturating_sub(used))
+                )
+            } else {
+                format!("{} (不限额)", format_bytes(used))
+            };
+            return format!(
+                "👤 <b>节点用量查询</b> — <b>{}</b>\n\
+                 • 状态：{}\n\
+                 • 已用流量：<code>{}</code>\n\
+                 • 到期时间：<code>{}</code>",
+                esc_html(&client.client_name),
+                if client.active {
+                    "🟢 正常启用"
+                } else {
+                    "🔴 已停用"
+                },
+                quota_str,
+                esc_html(&format_expiry_ms(client.expiry_ms))
+            );
         }
 
         "❓ 未找到对应的订阅或凭据，请核对订阅 Token 或客户端 UUID。".to_string()

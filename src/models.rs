@@ -1320,6 +1320,9 @@ fn default_resource_threshold_pct() -> u8 {
 pub struct TelegramBotConfig {
     /// Enable long-polling interactive Telegram Bot commands (/status, /cluster, /inbounds, /find, /sub, /backup, etc.)
     pub interactive_enabled: bool,
+    /// Dedicated Telegram numeric User IDs authorized to invoke admin bot commands (comma/space separated).
+    /// When empty, falls back ONLY to positive private user IDs from `tg_chat_id` (never negative group/channel IDs).
+    pub admin_user_ids: String,
     /// Allow non-admin users to query ONLY their own subscription usage via `/sub <token>`
     pub allow_public_sub_query: bool,
     /// Send alert on successful admin web login
@@ -1349,6 +1352,7 @@ impl Default for TelegramBotConfig {
     fn default() -> Self {
         Self {
             interactive_enabled: false,
+            admin_user_ids: String::new(),
             allow_public_sub_query: false,
             notify_login_success: false,
             notify_login_failure: true,

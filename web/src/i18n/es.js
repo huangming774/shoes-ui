@@ -649,6 +649,8 @@ export default {
     tgBotSection: 'Alertas proactivas y Bot interactivo de Telegram',
     tgInteractiveEnable: 'Habilitar Bot interactivo de Telegram (long-polling, sin abrir puertos)',
     tgInteractiveHint: 'Comandos: /status, /cluster, /inbounds, /find, /sub, /reload_shoes, /restart_shoes, /backup, /id',
+    tgAdminUserIds: 'Lista blanca de User IDs admin (comandos interactivos)',
+    tgAdminUserIdsHint: 'Introduce los Telegram User IDs personales autorizados para comandos de administración (enteros positivos, separados por comas; envía /id para consultarlo). Si está vacío, solo hereda IDs privados positivos del Chat ID; los grupos de alerta (IDs negativos) nunca otorgan acceso admin/backup y /backup solo funciona en chat privado.',
     tgPublicSubQuery: 'Permitir consulta pública de tráfico con /sub <token_o_UUID>',
     tgApiBaseUrl: 'URL base personalizada de Telegram API (opcional)',
     tgAlertsLabel: 'Enviar alertas automáticas a los Chat ID de administrador:',

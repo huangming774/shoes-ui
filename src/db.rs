@@ -24,6 +24,27 @@ pub struct Database {
 }
 
 const BATCH_ID_CHUNK: usize = 200;
+const CURRENT_SCHEMA_VERSION: &str = "2";
+const ALL_TABLES_LOCK_SQL: &str = "LOCK TABLE users, core_minutes, core_events, daily_traffic, settings, inbounds, clients, certificates, outbound_groups, routing_rules, dns_groups, rule_source_groups, subscriptions, cluster_nodes IN EXCLUSIVE MODE";
+
+#[derive(Debug, Clone, Default)]
+pub struct SubUsageSummary {
+    pub matched_nodes: usize,
+    pub up_bytes: u64,
+    pub down_bytes: u64,
+    pub total_quota_bytes: u64,
+    pub min_expiry_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClientUsageSummary {
+    pub client_name: String,
+    pub active: bool,
+    pub up_bytes: u64,
+    pub down_bytes: u64,
+    pub quota_bytes: u64,
+    pub expiry_ms: i64,
+}
 
 const HAS_PORT_RANGE_SQLITE: &str = "CASE WHEN json_valid(protocol_settings)
     THEN coalesce(json_extract(protocol_settings, '$.port_range'), '') <> '' ELSE 0 END";
@@ -281,11 +302,51 @@ impl Database {
     }
 
     pub fn open_with_config(data_dir: &Path, cfg: &DbConfig) -> Result<Self> {
-        if cfg.is_postgres() {
-            Self::open_postgres(&cfg.url, data_dir)
-        } else {
-            Self::open(&data_dir.join("panel.db"), data_dir)
+        match cfg.kind()? {
+            DbKind::Postgres => Self::open_postgres(&cfg.url, data_dir),
+            DbKind::Sqlite => Self::open(&data_dir.join("panel.db"), data_dir),
         }
+    }
+
+    /// Opens the configured database backend WITHOUT running DDL or schema migrations.
+    /// Used by read-only CLI commands (`db status`, `backup`) so they never acquire
+    /// `ACCESS EXCLUSIVE` locks behind active readers on PostgreSQL or mutate SQLite files.
+    pub fn open_readonly_with_config(data_dir: &Path, cfg: &DbConfig) -> Result<Self> {
+        match cfg.kind()? {
+            DbKind::Postgres => {
+                let backend = SqlBackend::open_postgres(&cfg.url)?;
+                Ok(Self {
+                    backend,
+                    data_dir: data_dir.to_path_buf(),
+                })
+            }
+            DbKind::Sqlite => {
+                let backend = SqlBackend::open_sqlite_existing(&data_dir.join("panel.db"))?;
+                Ok(Self {
+                    backend,
+                    data_dir: data_dir.to_path_buf(),
+                })
+            }
+        }
+    }
+
+    /// Probes a PostgreSQL database read-only (zero DDL / zero writes) to check whether it
+    /// already contains an initialized shoes-panel `users` table with at least one admin account.
+    pub fn has_existing_panel_data_postgres(url: &str) -> Result<bool> {
+        let backend = SqlBackend::open_postgres(url)?;
+        let table_exists = backend
+            .query_one(
+                "SELECT CASE WHEN to_regclass('public.users') IS NULL THEN 0 ELSE 1 END",
+                sql_params![],
+            )?
+            .get_i64(0)?;
+        if table_exists == 0 {
+            return Ok(false);
+        }
+        let user_count = backend
+            .query_one("SELECT COUNT(*) FROM users", sql_params![])?
+            .get_i64(0)?;
+        Ok(user_count > 0)
     }
 
     pub fn kind(&self) -> DbKind {
@@ -334,7 +395,124 @@ impl Database {
         Ok(())
     }
 
+    fn seed_missing_defaults_tx(
+        tx: &mut SqlTx<'_>,
+        port: &str,
+        bin: &str,
+        config: &str,
+        secret: &str,
+        instance_id: &str,
+    ) -> Result<()> {
+        // Seed default admin user (`admin` / `admin`) if users table is empty
+        let user_count = tx
+            .query_one("SELECT COUNT(*) FROM users", sql_params![])?
+            .get_i64(0)?;
+        if user_count == 0 {
+            let hash = hash_password("admin")?;
+            let now = Utc::now().timestamp_millis();
+            tx.execute(
+                "INSERT INTO users (username, password_hash, updated_at) VALUES (?1, ?2, ?3)",
+                sql_params!["admin", hash, now],
+            )?;
+        }
+
+        // Seed default subscription (`default`) if subscriptions table is empty
+        let sub_count = tx
+            .query_one("SELECT COUNT(*) FROM subscriptions", sql_params![])?
+            .get_i64(0)?;
+        if sub_count == 0 {
+            let now = Utc::now().timestamp_millis();
+            tx.execute(
+                "INSERT INTO subscriptions (sub_id, token, name, enable, created_at) VALUES (?1, ?2, ?3, 1, ?4)",
+                sql_params!["default", generate_random_alnum(22), "默认订阅 / Default", now],
+            )?;
+        }
+
+        // Seed missing keys in a single multi-row statement on first startup or older DB open.
+        let defaults = [
+            ("panel_listen", "0.0.0.0"),
+            ("panel_port", port),
+            ("panel_base_path", "/"),
+            ("panel_cert_file", ""),
+            ("panel_key_file", ""),
+            ("public_host", ""),
+            ("sub_public_url", ""),
+            ("shoes_bin_path", bin),
+            ("shoes_config_path", config),
+            ("clash_api_addr", "127.0.0.1:19090"),
+            ("clash_api_secret", secret),
+            ("shoes_auto_start", "true"),
+            ("shoes_extra_yaml", ""),
+            ("session_ttl_hours", "168"),
+            ("auto_backup_enabled", "false"),
+            ("auto_backup_interval_hours", "24"),
+            ("auto_backup_retain_count", "7"),
+            ("tg_bot_token", ""),
+            ("tg_chat_id", ""),
+            ("tg_backup_enabled", "false"),
+            ("tg_bot_config_json", "{}"),
+            ("totp_enabled", "false"),
+            ("totp_secret", ""),
+            ("totp_pending_secret", ""),
+            ("totp_recovery_hashes", "[]"),
+            ("totp_last_used_step", ""),
+            ("core_global_settings", "{}"),
+            ("cluster_instance_id", instance_id),
+            ("cluster_local_name", ""),
+            ("cluster_local_region", ""),
+            ("cluster_local_region_flag", ""),
+            ("cluster_api_token", ""),
+        ];
+        let sql = build_settings_batch_sql(defaults.len(), false);
+        let mut vals = Vec::with_capacity(defaults.len() * 2);
+        for (k, v) in defaults {
+            vals.push(SqlVal::from(k));
+            vals.push(SqlVal::from(v));
+        }
+        tx.execute(&sql, &vals)?;
+        Ok(())
+    }
+
     fn init_schema(&self) -> Result<()> {
+        self.init_schema_inner(false)
+    }
+
+    fn init_schema_inner(&self, force_migrate: bool) -> Result<()> {
+        const REQUIRED_SETTING_KEYS: &[&str] = &[
+            "panel_listen",
+            "panel_port",
+            "panel_base_path",
+            "panel_cert_file",
+            "panel_key_file",
+            "public_host",
+            "sub_public_url",
+            "shoes_bin_path",
+            "shoes_config_path",
+            "clash_api_addr",
+            "clash_api_secret",
+            "shoes_auto_start",
+            "shoes_extra_yaml",
+            "session_ttl_hours",
+            "auto_backup_enabled",
+            "auto_backup_interval_hours",
+            "auto_backup_retain_count",
+            "tg_bot_token",
+            "tg_chat_id",
+            "tg_backup_enabled",
+            "tg_bot_config_json",
+            "totp_enabled",
+            "totp_secret",
+            "totp_pending_secret",
+            "totp_recovery_hashes",
+            "totp_last_used_step",
+            "core_global_settings",
+            "cluster_instance_id",
+            "cluster_local_name",
+            "cluster_local_region",
+            "cluster_local_region_flag",
+            "cluster_api_token",
+        ];
+
         let port = std::env::var("PANEL_PORT").unwrap_or_else(|_| "54321".into());
         let bin = Self::default_shoes_bin_path(&self.data_dir);
         let config = self
@@ -344,6 +522,74 @@ impl Database {
             .into_owned();
         let secret = generate_random_alnum(32);
         let instance_id = generate_uuid();
+
+        // Fast lock-free read-only version check: if the schema is already at CURRENT_SCHEMA_VERSION,
+        // skip ALL DDL (zero `ALTER TABLE` / `ACCESS EXCLUSIVE` locks on PostgreSQL!).
+        let settings_table_exists = if force_migrate {
+            false
+        } else {
+            match self.backend.kind() {
+                DbKind::Sqlite => self
+                    .backend
+                    .query_one(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'settings'",
+                        sql_params![],
+                    )?
+                    .get_i64(0)?
+                    > 0,
+                DbKind::Postgres => self
+                    .backend
+                    .query_one(
+                        "SELECT CASE WHEN to_regclass('public.settings') IS NULL THEN 0 ELSE 1 END",
+                        sql_params![],
+                    )?
+                    .get_i64(0)?
+                    > 0,
+            }
+        };
+
+        if settings_table_exists {
+            let current_ver = self
+                .backend
+                .query_opt(
+                    "SELECT value FROM settings WHERE key = 'schema_version'",
+                    sql_params![],
+                )?
+                .map(|r| r.get_string(0))
+                .transpose()?;
+            if current_ver.as_deref() == Some(CURRENT_SCHEMA_VERSION) {
+                let user_count = self
+                    .backend
+                    .query_one("SELECT COUNT(*) FROM users", sql_params![])?
+                    .get_i64(0)?;
+                let sub_count = self
+                    .backend
+                    .query_one("SELECT COUNT(*) FROM subscriptions", sql_params![])?
+                    .get_i64(0)?;
+                let existing_keys: HashSet<String> = self
+                    .backend
+                    .query_all("SELECT key FROM settings", sql_params![])?
+                    .into_iter()
+                    .map(|r| r.get_string(0))
+                    .collect::<Result<_>>()?;
+                let all_keys_present = REQUIRED_SETTING_KEYS
+                    .iter()
+                    .all(|k| existing_keys.contains(*k));
+                if user_count > 0 && sub_count > 0 && all_keys_present {
+                    return Ok(());
+                }
+                return self.backend.transaction(move |tx| {
+                    Self::seed_missing_defaults_tx(
+                        tx,
+                        &port,
+                        &bin,
+                        &config,
+                        &secret,
+                        &instance_id,
+                    )
+                });
+            }
+        }
 
         self.backend.transaction(move |tx| {
             match tx.kind() {
@@ -426,6 +672,8 @@ impl Database {
                         );
                         CREATE INDEX IF NOT EXISTS idx_clients_inbound ON clients(inbound_id);
                         CREATE INDEX IF NOT EXISTS idx_clients_sub ON clients(sub_id);
+                        CREATE INDEX IF NOT EXISTS idx_clients_uuid_lower ON clients(LOWER(uuid)) WHERE uuid <> '';
+                        CREATE INDEX IF NOT EXISTS idx_clients_password ON clients(password) WHERE password <> '';
 
                         CREATE TABLE IF NOT EXISTS certificates (
                             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -628,7 +876,6 @@ impl Database {
                             WHERE enable = 1 AND expiry_time > 0;
                         CREATE INDEX IF NOT EXISTS idx_inbounds_quota ON inbounds(id)
                             WHERE enable = 1 AND total_quota_bytes > 0;
-                        DROP INDEX IF EXISTS idx_inbounds_range;
                         CREATE INDEX IF NOT EXISTS idx_inbounds_port_range ON inbounds(id)
                             WHERE COALESCE(NULLIF(protocol_settings, '')::jsonb ->> 'port_range', '') <> '';
 
@@ -656,6 +903,8 @@ impl Database {
                         );
                         CREATE INDEX IF NOT EXISTS idx_clients_inbound ON clients(inbound_id);
                         CREATE INDEX IF NOT EXISTS idx_clients_sub ON clients(sub_id);
+                        CREATE INDEX IF NOT EXISTS idx_clients_uuid_lower ON clients(LOWER(uuid)) WHERE uuid <> '';
+                        CREATE INDEX IF NOT EXISTS idx_clients_password ON clients(password) WHERE password <> '';
 
                         CREATE TABLE IF NOT EXISTS certificates (
                             id BIGSERIAL PRIMARY KEY,
@@ -747,86 +996,57 @@ impl Database {
                             sort_order BIGINT NOT NULL DEFAULT 100,
                             created_at BIGINT NOT NULL,
                             updated_at BIGINT NOT NULL
-                        );
-
-                        ALTER TABLE routing_rules ADD COLUMN IF NOT EXISTS no_resolve BIGINT NOT NULL DEFAULT 0;
-                        ALTER TABLE routing_rules ADD COLUMN IF NOT EXISTS override_address TEXT NOT NULL DEFAULT '';
-                        ALTER TABLE clients ADD COLUMN IF NOT EXISTS wg_private_key TEXT NOT NULL DEFAULT '';
-                        ALTER TABLE clients ADD COLUMN IF NOT EXISTS wg_public_key TEXT NOT NULL DEFAULT '';
-                        ALTER TABLE clients ADD COLUMN IF NOT EXISTS wg_preshared_key TEXT NOT NULL DEFAULT '';
-                        ALTER TABLE clients ADD COLUMN IF NOT EXISTS wg_allowed_ips TEXT NOT NULL DEFAULT '';
-                        ALTER TABLE clients ADD COLUMN IF NOT EXISTS wg_keepalive BIGINT NOT NULL DEFAULT 25;
-                        ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS template TEXT NOT NULL DEFAULT '';
-                        ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS include_cluster BIGINT NOT NULL DEFAULT 1;",
+                        );",
                     )?;
+
+                    // Drop obsolete idx_inbounds_range ONLY if it actually exists (avoids taking
+                    // unnecessary ACCESS EXCLUSIVE lock on inbounds during upgrades).
+                    let legacy_idx = tx
+                        .query_one(
+                            "SELECT COUNT(*) FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'idx_inbounds_range'",
+                            sql_params![],
+                        )?
+                        .get_i64(0)?;
+                    if legacy_idx > 0 {
+                        tx.execute("DROP INDEX IF EXISTS idx_inbounds_range", sql_params![])?;
+                    }
+
+                    // Only issue ALTER TABLE when a legacy column is actually missing, avoiding
+                    // unconditional ACCESS EXCLUSIVE locks on up-to-date tables.
+                    let existing_cols: HashSet<(String, String)> = tx
+                        .query_all(
+                            "SELECT table_name, column_name FROM information_schema.columns
+                             WHERE table_schema = current_schema()
+                               AND table_name IN ('routing_rules', 'clients', 'subscriptions')",
+                            sql_params![],
+                        )?
+                        .into_iter()
+                        .map(|r| Ok((r.get_string(0)?, r.get_string(1)?)))
+                        .collect::<Result<_>>()?;
+                    for (tbl, col, ddl) in [
+                        ("routing_rules", "no_resolve", "ALTER TABLE routing_rules ADD COLUMN no_resolve BIGINT NOT NULL DEFAULT 0"),
+                        ("routing_rules", "override_address", "ALTER TABLE routing_rules ADD COLUMN override_address TEXT NOT NULL DEFAULT ''"),
+                        ("clients", "wg_private_key", "ALTER TABLE clients ADD COLUMN wg_private_key TEXT NOT NULL DEFAULT ''"),
+                        ("clients", "wg_public_key", "ALTER TABLE clients ADD COLUMN wg_public_key TEXT NOT NULL DEFAULT ''"),
+                        ("clients", "wg_preshared_key", "ALTER TABLE clients ADD COLUMN wg_preshared_key TEXT NOT NULL DEFAULT ''"),
+                        ("clients", "wg_allowed_ips", "ALTER TABLE clients ADD COLUMN wg_allowed_ips TEXT NOT NULL DEFAULT ''"),
+                        ("clients", "wg_keepalive", "ALTER TABLE clients ADD COLUMN wg_keepalive BIGINT NOT NULL DEFAULT 25"),
+                        ("subscriptions", "template", "ALTER TABLE subscriptions ADD COLUMN template TEXT NOT NULL DEFAULT ''"),
+                        ("subscriptions", "include_cluster", "ALTER TABLE subscriptions ADD COLUMN include_cluster BIGINT NOT NULL DEFAULT 1"),
+                    ] {
+                        if !existing_cols.contains(&(tbl.to_string(), col.to_string())) {
+                            tx.execute(ddl, sql_params![])?;
+                        }
+                    }
                 }
             }
 
-            // Seed default admin user (`admin` / `admin`) if users table is empty
-            let user_count = tx.query_one("SELECT COUNT(*) FROM users", sql_params![])?.get_i64(0)?;
-            if user_count == 0 {
-                let hash = hash_password("admin")?;
-                let now = Utc::now().timestamp_millis();
-                tx.execute(
-                    "INSERT INTO users (username, password_hash, updated_at) VALUES (?1, ?2, ?3)",
-                    sql_params!["admin", hash, now],
-                )?;
-            }
-
-            // Seed default subscription (`default`) if subscriptions table is empty
-            let sub_count = tx
-                .query_one("SELECT COUNT(*) FROM subscriptions", sql_params![])?
-                .get_i64(0)?;
-            if sub_count == 0 {
-                let now = Utc::now().timestamp_millis();
-                tx.execute(
-                    "INSERT INTO subscriptions (sub_id, token, name, enable, created_at) VALUES (?1, ?2, ?3, 1, ?4)",
-                    sql_params!["default", generate_random_alnum(22), "默认订阅 / Default", now],
-                )?;
-            }
-
-            // Seed missing keys in a single multi-row statement on first startup or older DB open.
-            let defaults = [
-                ("panel_listen", "0.0.0.0"),
-                ("panel_port", port.as_str()),
-                ("panel_base_path", "/"),
-                ("panel_cert_file", ""),
-                ("panel_key_file", ""),
-                ("public_host", ""),
-                ("sub_public_url", ""),
-                ("shoes_bin_path", bin.as_str()),
-                ("shoes_config_path", config.as_str()),
-                ("clash_api_addr", "127.0.0.1:19090"),
-                ("clash_api_secret", secret.as_str()),
-                ("shoes_auto_start", "true"),
-                ("shoes_extra_yaml", ""),
-                ("session_ttl_hours", "168"),
-                ("auto_backup_enabled", "false"),
-                ("auto_backup_interval_hours", "24"),
-                ("auto_backup_retain_count", "7"),
-                ("tg_bot_token", ""),
-                ("tg_chat_id", ""),
-                ("tg_backup_enabled", "false"),
-                ("tg_bot_config_json", "{}"),
-                ("totp_enabled", "false"),
-                ("totp_secret", ""),
-                ("totp_pending_secret", ""),
-                ("totp_recovery_hashes", "[]"),
-                ("totp_last_used_step", ""),
-                ("core_global_settings", "{}"),
-                ("cluster_instance_id", instance_id.as_str()),
-                ("cluster_local_name", ""),
-                ("cluster_local_region", ""),
-                ("cluster_local_region_flag", ""),
-                ("cluster_api_token", ""),
-            ];
-            let sql = build_settings_batch_sql(defaults.len(), false);
-            let mut vals = Vec::with_capacity(defaults.len() * 2);
-            for (k, v) in defaults {
-                vals.push(SqlVal::from(k));
-                vals.push(SqlVal::from(v));
-            }
-            tx.execute(&sql, &vals)?;
+            Self::seed_missing_defaults_tx(tx, &port, &bin, &config, &secret, &instance_id)?;
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES ('schema_version', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                sql_params![CURRENT_SCHEMA_VERSION],
+            )?;
 
             Ok(())
         })
@@ -1049,6 +1269,73 @@ impl Database {
         Ok(())
     }
 
+    /// Streams a consistent point-in-time portable SQLite `.db` backup directly to `dest_path`
+    /// with O(batch_size) memory usage (never buffering the entire database in RAM).
+    /// - SQLite: uses SQLite's online Backup API directly into a staged file + atomic rename.
+    /// - PostgreSQL: streams a `REPEATABLE READ READ ONLY` snapshot over a dedicated short-lived
+    ///   connection directly into a staged SQLite file, checkpoints WAL to `DELETE`, and atomically renames.
+    pub fn backup_to_file(&self, dest_path: &Path) -> Result<u64> {
+        let parent = dest_path
+            .parent()
+            .ok_or_else(|| anyhow!("invalid backup destination path {}", dest_path.display()))?;
+        std::fs::create_dir_all(parent)?;
+        let staging = tempfile::tempdir_in(parent)?;
+        let stage_path = staging.path().join("snapshot.db");
+
+        match self.backend.kind() {
+            DbKind::Sqlite => {
+                self.backend
+                    .with_sqlite_conn(|src_conn| {
+                        let mut dst_conn = Connection::open(&stage_path)?;
+                        dst_conn.execute_batch("PRAGMA journal_mode = DELETE;")?;
+                        let backup = rusqlite::backup::Backup::new(src_conn, &mut dst_conn)
+                            .context("Failed to initialize SQLite backup handle")?;
+                        backup
+                            .run_to_completion(128, std::time::Duration::from_millis(5), None)
+                            .context("SQLite online backup failed")?;
+                        Ok(())
+                    })
+                    .transpose()?;
+            }
+            DbKind::Postgres => {
+                let temp_db = Database::open(&stage_path, &self.data_dir)?;
+                temp_db
+                    .backend
+                    .with_sqlite_conn(|conn| {
+                        {
+                            let tx = conn
+                                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                            let mut wrapped = SqlTx::Sqlite(tx);
+                            for &(table, _) in ALL_TABLES_COLUMNS.iter().rev() {
+                                wrapped.execute(&format!("DELETE FROM {table}"), sql_params![])?;
+                            }
+                            self.backend
+                                .stream_postgres_snapshot(ALL_TABLES_COLUMNS, |table, cols, batch| {
+                                    Self::insert_batch_tx(&mut wrapped, table, cols, batch)
+                                })?;
+                            if let SqlTx::Sqlite(tx) = wrapped {
+                                tx.commit()?;
+                            }
+                        }
+                        conn.execute_batch(
+                            "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;",
+                        )?;
+                        Ok(())
+                    })
+                    .transpose()?;
+                drop(temp_db);
+            }
+        }
+
+        crate::acme_util::set_private_file_permissions(&stage_path);
+        let size = std::fs::metadata(&stage_path)?.len();
+        std::fs::rename(&stage_path, dest_path).with_context(|| {
+            format!("failed to persist backup snapshot to {}", dest_path.display())
+        })?;
+        crate::acme_util::set_private_file_permissions(dest_path);
+        Ok(size)
+    }
+
     pub fn backup_snapshot(&self) -> Result<Vec<u8>> {
         if let Some(res) = self.backend.with_sqlite_conn(|conn| {
             let snapshot = conn.serialize(rusqlite::DatabaseName::Main)?;
@@ -1056,37 +1343,16 @@ impl Database {
         }) {
             return res;
         }
-
-        // PostgreSQL: stream a consistent REPEATABLE READ READ ONLY snapshot over a
-        // dedicated short-lived PG connection directly into a temporary SQLite `.db`,
-        // avoiding main-worker blocking and keeping RAM usage O(batch_size).
         let staging = tempfile::tempdir_in(&self.data_dir)?;
         let temp_path = staging.path().join("pg-export.db");
-        let temp_db = Database::open(&temp_path, &self.data_dir)?;
-        temp_db
-            .backend
-            .with_sqlite_conn(|conn| {
-                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                let mut wrapped = SqlTx::Sqlite(tx);
-                for &(table, _) in ALL_TABLES_COLUMNS.iter().rev() {
-                    wrapped.execute(&format!("DELETE FROM {table}"), sql_params![])?;
-                }
-                self.backend
-                    .stream_postgres_snapshot(ALL_TABLES_COLUMNS, |table, cols, batch| {
-                        Self::insert_batch_tx(&mut wrapped, table, cols, batch)
-                    })?;
-                if let SqlTx::Sqlite(tx) = wrapped {
-                    tx.commit()?;
-                }
-                Ok(())
-            })
-            .transpose()?;
-        temp_db.backup_snapshot()
+        self.backup_to_file(&temp_path)?;
+        std::fs::read(&temp_path).context("failed to read streamed PostgreSQL snapshot")
     }
 
     /// Validates an uploaded SQLite backup image, creates a safety pre-restore snapshot,
-    /// restores atomically (via SQLite's online Backup API on SQLite, or a single atomic
-    /// transaction + sequence sync on PostgreSQL), and preserves full schema compatibility.
+    /// restores atomically (via SQLite's online Backup API on SQLite, or a single locked
+    /// transaction capturing pre-restore snapshot + replacement + sequence sync on PostgreSQL),
+    /// ensuring ZERO window where a committed write can vanish from both live DB and safety backup.
     pub fn restore_from_bytes(&self, raw_bytes: &[u8]) -> Result<String> {
         use std::io::Write;
 
@@ -1141,7 +1407,7 @@ impl Database {
             },
             data_dir: self.data_dir.clone(),
         };
-        candidate.init_schema()?;
+        candidate.init_schema_inner(true)?;
         candidate.get_settings()?;
         candidate.list_inbounds()?;
         candidate.list_subscriptions()?;
@@ -1176,7 +1442,7 @@ impl Database {
             "Uploaded database contains broken foreign key references"
         );
 
-        // Save pre-restore safety backup (.db)
+        // Prepare destination path for pre-restore safety backup (.db)
         let backup_dir = self.data_dir.join("backups");
         std::fs::create_dir_all(&backup_dir)?;
         let pre_name = format!(
@@ -1185,16 +1451,26 @@ impl Database {
             generate_uuid()
         );
         let pre_path = backup_dir.join(&pre_name);
-        let mut temp_backup = tempfile::NamedTempFile::new_in(&backup_dir)?;
 
         match self.backend.kind() {
             DbKind::Sqlite => {
                 self.backend
                     .with_sqlite_conn(|dst_conn| {
-                        let snapshot = dst_conn.serialize(rusqlite::DatabaseName::Main)?;
-                        temp_backup.write_all(&snapshot)?;
-                        temp_backup.as_file().sync_all()?;
-                        temp_backup.persist_noclobber(&pre_path)?;
+                        let pre_staging = tempfile::tempdir_in(&backup_dir)?;
+                        let pre_stage_path = pre_staging.path().join("pre.db");
+                        {
+                            let mut pre_conn = Connection::open(&pre_stage_path)?;
+                            pre_conn.execute_batch("PRAGMA journal_mode = DELETE;")?;
+                            let pre_bkp = rusqlite::backup::Backup::new(dst_conn, &mut pre_conn)
+                                .context("Failed to initialize SQLite pre-restore backup")?;
+                            pre_bkp
+                                .run_to_completion(128, std::time::Duration::from_millis(5), None)
+                                .context("SQLite pre-restore backup failed")?;
+                        }
+                        crate::acme_util::set_private_file_permissions(&pre_stage_path);
+                        std::fs::rename(&pre_stage_path, &pre_path)?;
+                        crate::acme_util::set_private_file_permissions(&pre_path);
+
                         let backup = rusqlite::backup::Backup::new(&src_conn, dst_conn)
                             .context("Failed to initialize SQLite restore backup handle")?;
                         backup
@@ -1206,23 +1482,63 @@ impl Database {
                 Ok(pre_name)
             }
             DbKind::Postgres => {
-                // Capture live PG snapshot into pre-restore-*.db via dedicated connection
-                let live_snapshot = self.backup_snapshot()?;
-                temp_backup.write_all(&live_snapshot)?;
-                temp_backup.as_file().sync_all()?;
-                temp_backup.persist_noclobber(&pre_path)?;
+                // Single atomic PostgreSQL transaction:
+                // 1. Acquire `EXCLUSIVE` lock on ALL 14 tables first, waiting for any in-flight
+                //    writers to commit and blocking ALL new writers until restore commits.
+                // 2. Stream the quiesced live PG state directly from THIS locked transaction into
+                //    `pre-restore-*.db` (O(batch_size) RAM, zero gap between snapshot and wipe!).
+                // 3. Delete all 14 tables, stream validated SQLite candidate rows in batches,
+                //    reset BIGSERIAL sequences, persist `pre-restore-*.db`, and commit.
+                let data_dir_owned = self.data_dir.clone();
+                let backup_dir_owned = backup_dir.clone();
+                let pre_path_owned = pre_path.clone();
 
-                // Stream all 14 validated tables in batches directly from SQLite into one atomic
-                // PostgreSQL transaction using chunked multi-row INSERTs (O(batch_size) RAM).
                 self.backend
                     .transaction(move |tx| {
+                        tx.execute(ALL_TABLES_LOCK_SQL, sql_params![])?;
+
+                        let pre_staging = tempfile::tempdir_in(&backup_dir_owned)?;
+                        let pre_stage_path = pre_staging.path().join("pre-restore.db");
+                        let pre_db = Database::open(&pre_stage_path, &data_dir_owned)?;
+                        pre_db
+                            .backend
+                            .with_sqlite_conn(|pre_conn| {
+                                {
+                                    let ptx = pre_conn.transaction_with_behavior(
+                                        rusqlite::TransactionBehavior::Immediate,
+                                    )?;
+                                    let mut wrapped = SqlTx::Sqlite(ptx);
+                                    for &(table, _) in ALL_TABLES_COLUMNS.iter().rev() {
+                                        wrapped.execute(
+                                            &format!("DELETE FROM {table}"),
+                                            sql_params![],
+                                        )?;
+                                    }
+                                    for &(table, cols) in ALL_TABLES_COLUMNS {
+                                        tx.stream_pg_table_batches(table, cols, |batch| {
+                                            Self::insert_batch_tx(&mut wrapped, table, cols, batch)
+                                        })?;
+                                    }
+                                    if let SqlTx::Sqlite(ptx) = wrapped {
+                                        ptx.commit()?;
+                                    }
+                                }
+                                pre_conn.execute_batch(
+                                    "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;",
+                                )?;
+                                Ok(())
+                            })
+                            .transpose()?;
+                        drop(pre_db);
+
                         for &(table, _) in ALL_TABLES_COLUMNS.iter().rev() {
                             tx.execute(&format!("DELETE FROM {table}"), sql_params![])?;
                         }
                         for &(table, cols) in ALL_TABLES_COLUMNS {
                             let cols_sql = cols.join(", ");
                             let batch_rows = (800 / cols.len()).clamp(1, 100);
-                            let mut stmt = src_conn.prepare(&format!("SELECT {cols_sql} FROM {table}"))?;
+                            let mut stmt =
+                                src_conn.prepare(&format!("SELECT {cols_sql} FROM {table}"))?;
                             let col_count = stmt.column_count();
                             let mut rows_cursor = stmt.query([])?;
                             let mut batch: Vec<Vec<SqlVal>> = Vec::with_capacity(batch_rows);
@@ -1255,6 +1571,10 @@ impl Database {
                         for &table in SERIAL_TABLES {
                             Self::reset_pg_sequence_full(tx, table)?;
                         }
+
+                        crate::acme_util::set_private_file_permissions(&pre_stage_path);
+                        std::fs::rename(&pre_stage_path, &pre_path_owned)?;
+                        crate::acme_util::set_private_file_permissions(&pre_path_owned);
                         Ok(())
                     })
                     .context("PostgreSQL restore transaction failed")?;
@@ -1439,17 +1759,34 @@ impl Database {
         candidate: &str,
         allow_recovery: bool,
     ) -> Result<TotpVerifyOutcome> {
-        let mut enabled = false;
-        let mut secret = String::new();
-        let mut recovery_raw = String::new();
-        let mut last_step: Option<i64> = None;
-
-        let rows = tx.query_all(
-            "SELECT key, value FROM settings WHERE key IN (
-                'totp_enabled', 'totp_secret', 'totp_recovery_hashes', 'totp_last_used_step'
-            )",
+        // Ensure state rows exist so row-level locking and conditional CAS updates always target
+        // an existing row even if the DB was manually edited.
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES ('totp_last_used_step', ''), ('totp_recovery_hashes', '[]')
+             ON CONFLICT(key) DO NOTHING",
             sql_params![],
         )?;
+
+        let select_sql = match tx.kind() {
+            DbKind::Postgres => {
+                "SELECT key, value FROM settings WHERE key IN (
+                    'totp_enabled', 'totp_secret', 'totp_recovery_hashes', 'totp_last_used_step'
+                ) ORDER BY key FOR UPDATE"
+            }
+            DbKind::Sqlite => {
+                "SELECT key, value FROM settings WHERE key IN (
+                    'totp_enabled', 'totp_secret', 'totp_recovery_hashes', 'totp_last_used_step'
+                ) ORDER BY key"
+            }
+        };
+
+        let mut enabled = false;
+        let mut secret = String::new();
+        let mut recovery_raw = "[]".to_string();
+        let mut last_step_raw = String::new();
+        let mut last_step: Option<i64> = None;
+
+        let rows = tx.query_all(select_sql, sql_params![])?;
         for row in rows {
             let k = row.get_string(0)?;
             let v = row.get_string(1)?;
@@ -1457,7 +1794,10 @@ impl Database {
                 "totp_enabled" => enabled = v.trim() == "true",
                 "totp_secret" => secret = v,
                 "totp_recovery_hashes" => recovery_raw = v,
-                "totp_last_used_step" => last_step = v.trim().parse::<i64>().ok(),
+                "totp_last_used_step" => {
+                    last_step = v.trim().parse::<i64>().ok();
+                    last_step_raw = v;
+                }
                 _ => {}
             }
         }
@@ -1473,13 +1813,17 @@ impl Database {
 
         let now_secs = Utc::now().timestamp();
         if let Some(step) = verify_totp_code_with_window(&secret, cand, now_secs, last_step)? {
-            let new_last = last_step.map_or(step, |prev| prev.max(step));
-            tx.execute(
-                "INSERT INTO settings (key, value) VALUES ('totp_last_used_step', ?1)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                sql_params![new_last.to_string()],
+            let new_last = last_step.map_or(step, |prev| prev.max(step)).to_string();
+            // Conditional CAS update combined with `FOR UPDATE` guarantees strictly single-use
+            // consumption even across multiple panel instances sharing one PostgreSQL server.
+            let affected = tx.execute(
+                "UPDATE settings SET value = ?1 WHERE key = 'totp_last_used_step' AND value = ?2",
+                sql_params![new_last, last_step_raw],
             )?;
-            return Ok(TotpVerifyOutcome::ValidTotp);
+            if affected == 1 {
+                return Ok(TotpVerifyOutcome::ValidTotp);
+            }
+            return Ok(TotpVerifyOutcome::Invalid);
         }
 
         if allow_recovery {
@@ -1487,12 +1831,14 @@ impl Database {
             if let Some(remaining) = consume_recovery_code(cand, &hashes) {
                 let rem_len = remaining.len();
                 let updated_json = serde_json::to_string(&remaining)?;
-                tx.execute(
-                    "INSERT INTO settings (key, value) VALUES ('totp_recovery_hashes', ?1)
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    sql_params![updated_json],
+                let affected = tx.execute(
+                    "UPDATE settings SET value = ?1 WHERE key = 'totp_recovery_hashes' AND value = ?2",
+                    sql_params![updated_json, recovery_raw],
                 )?;
-                return Ok(TotpVerifyOutcome::ValidRecovery { remaining: rem_len });
+                if affected == 1 {
+                    return Ok(TotpVerifyOutcome::ValidRecovery { remaining: rem_len });
+                }
+                return Ok(TotpVerifyOutcome::Invalid);
             }
         }
 
@@ -3356,6 +3702,119 @@ impl Database {
             .transpose()
     }
 
+    /// Aggregates local traffic, quota, earliest expiry, and enabled node count for a subscription
+    /// using indexed SQL without loading all inbounds/clients into memory.
+    pub fn local_subscription_usage(&self, sub_id: &str) -> Result<SubUsageSummary> {
+        let trimmed = sub_id.trim();
+        let match_all = trimmed.eq_ignore_ascii_case("all") || trimmed == "*";
+        let row = if match_all {
+            self.backend.query_one(
+                "SELECT
+                    COUNT(*),
+                    CAST(COALESCE(SUM(CASE WHEN i.up_bytes > 0 THEN i.up_bytes ELSE 0 END), 0) AS BIGINT),
+                    CAST(COALESCE(SUM(CASE WHEN i.down_bytes > 0 THEN i.down_bytes ELSE 0 END), 0) AS BIGINT),
+                    CAST(COALESCE(SUM(CASE WHEN i.total_quota_bytes > 0 THEN i.total_quota_bytes ELSE 0 END), 0) AS BIGINT),
+                    COALESCE(MIN(CASE WHEN i.expiry_time > 0 THEN i.expiry_time END), 0)
+                 FROM inbounds i
+                 WHERE i.enable <> 0 AND i.protocol <> 'portforward'
+                   AND EXISTS (
+                       SELECT 1 FROM clients c
+                       WHERE c.inbound_id = i.id AND c.enable <> 0
+                   )",
+                sql_params![],
+            )?
+        } else {
+            self.backend.query_one(
+                "SELECT
+                    COUNT(*),
+                    CAST(COALESCE(SUM(CASE WHEN i.up_bytes > 0 THEN i.up_bytes ELSE 0 END), 0) AS BIGINT),
+                    CAST(COALESCE(SUM(CASE WHEN i.down_bytes > 0 THEN i.down_bytes ELSE 0 END), 0) AS BIGINT),
+                    CAST(COALESCE(SUM(CASE WHEN i.total_quota_bytes > 0 THEN i.total_quota_bytes ELSE 0 END), 0) AS BIGINT),
+                    COALESCE(MIN(CASE WHEN i.expiry_time > 0 THEN i.expiry_time END), 0)
+                 FROM inbounds i
+                 WHERE i.enable <> 0 AND i.protocol <> 'portforward'
+                   AND EXISTS (
+                       SELECT 1 FROM clients c
+                       WHERE c.inbound_id = i.id AND c.enable <> 0 AND c.sub_id = ?1
+                   )",
+                sql_params![trimmed],
+            )?
+        };
+        Ok(SubUsageSummary {
+            matched_nodes: row.get_i64(0)?.max(0) as usize,
+            up_bytes: row.get_i64(1)?.max(0) as u64,
+            down_bytes: row.get_i64(2)?.max(0) as u64,
+            total_quota_bytes: row.get_i64(3)?.max(0) as u64,
+            min_expiry_ms: row.get_i64(4)?,
+        })
+    }
+
+    /// Point-lookup for a single client's usage summary by exact UUID (case-insensitive) or
+    /// password, backed by `idx_clients_uuid_lower` and `idx_clients_password`.
+    pub fn find_client_usage_by_credential(
+        &self,
+        credential: &str,
+    ) -> Result<Option<ClientUsageSummary>> {
+        let q = credential.trim();
+        if q.len() < 8 {
+            return Ok(None);
+        }
+        let q_lower = q.to_ascii_lowercase();
+        let row = self
+            .backend
+            .query_opt(
+                "SELECT c.name, c.enable, c.total_quota_bytes, c.expiry_time,
+                        i.enable, i.up_bytes, i.down_bytes, i.total_quota_bytes, i.expiry_time
+                 FROM clients c
+                 JOIN inbounds i ON i.id = c.inbound_id
+                 WHERE c.uuid <> '' AND LOWER(c.uuid) = ?1
+                 ORDER BY i.id ASC, c.id ASC
+                 LIMIT 1",
+                sql_params![q_lower],
+            )?
+            .or(self.backend.query_opt(
+                "SELECT c.name, c.enable, c.total_quota_bytes, c.expiry_time,
+                        i.enable, i.up_bytes, i.down_bytes, i.total_quota_bytes, i.expiry_time
+                 FROM clients c
+                 JOIN inbounds i ON i.id = c.inbound_id
+                 WHERE c.password <> '' AND c.password = ?1
+                 ORDER BY i.id ASC, c.id ASC
+                 LIMIT 1",
+                sql_params![q],
+            )?);
+
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        let c_name = r.get_string(0)?;
+        let c_enable = r.get_bool(1)?;
+        let c_quota = r.get_i64(2)?;
+        let c_expiry = r.get_i64(3)?;
+        let i_enable = r.get_bool(4)?;
+        let i_up = r.get_i64(5)?.max(0) as u64;
+        let i_down = r.get_i64(6)?.max(0) as u64;
+        let i_quota = r.get_i64(7)?;
+        let i_expiry = r.get_i64(8)?;
+
+        let quota_bytes = if c_quota > 0 {
+            c_quota as u64
+        } else if i_quota > 0 {
+            i_quota as u64
+        } else {
+            0
+        };
+        let expiry_ms = if c_expiry > 0 { c_expiry } else { i_expiry };
+
+        Ok(Some(ClientUsageSummary {
+            client_name: c_name,
+            active: i_enable && c_enable,
+            up_bytes: i_up,
+            down_bytes: i_down,
+            quota_bytes,
+            expiry_ms,
+        }))
+    }
+
     pub fn subscriptions_with_counts(&self) -> Result<Vec<(SubscriptionRecord, i64)>> {
         let rows = self.backend.query_all(
             "WITH counts AS (
@@ -4285,14 +4744,24 @@ mod tests {
         let url = temp_pg.test_url.clone();
         let dir = tempfile::tempdir()?;
 
+        // 0. Brand-new empty PostgreSQL DB must report has_existing_panel_data = false
+        assert!(!Database::has_existing_panel_data_postgres(&url)?);
+
         // 1. Fresh open & idempotent reopen
         let db = Database::open_postgres(&url, dir.path())?;
         assert_eq!(db.kind(), DbKind::Postgres);
-        assert!(db.display_target().contains("***"));
+        assert!(
+            db.display_target().starts_with("postgres://")
+                && !db.display_target().contains("123")
+                && db.display_target().ends_with(&format!("/{}", temp_pg.db_name)),
+            "unexpected display_target: {}",
+            db.display_target()
+        );
+        assert!(Database::has_existing_panel_data_postgres(&url)?);
         assert!(db.is_default_credentials());
         assert!(db.verify_user("admin", "admin")?);
 
-        // Reopen on existing schema (idempotent DDL + migrations)
+        // Reopen on existing schema (versioned lock-free fast path)
         let db = Database::open_postgres(&url, dir.path())?;
         assert_eq!(db.get_admin_username()?, "admin");
 
@@ -4673,8 +5142,311 @@ mod tests {
         // 10 inbounds * (1 primary port + 6 ports in range) = 70 distinct reserved ports
         assert_eq!(reserved.len(), 70);
 
+        // 10. Regression tests for audit findings on live PG 18.6:
+        // (a) `db status` (`open_readonly_with_config`), fast-path `open_postgres`, AND upgrade
+        //     from missing `schema_version` must NEVER block behind a plain READ ONLY reader on
+        //     `routing_rules` even with a strict 500ms lock_timeout!
+        {
+            let reader_url = url.clone();
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+            let reader_handle = std::thread::spawn(move || -> Result<()> {
+                let reader_backend = SqlBackend::open_postgres(&reader_url)?;
+                reader_backend.read_transaction(move |tx| {
+                    let _ = tx.query_one("SELECT COUNT(*) FROM routing_rules", sql_params![])?;
+                    let _ = ready_tx.send(());
+                    let _ = done_rx.recv();
+                    Ok(())
+                })
+            });
+            ready_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .context("timed out waiting for PG reader tx")?;
+
+            let sep = if url.contains('?') { '&' } else { '?' };
+            let timeout_url = format!("{url}{sep}options=-c%20lock_timeout%3D500ms");
+            let ro_db = Database::open_readonly_with_config(
+                dir.path(),
+                &DbConfig::postgres(timeout_url.clone()),
+            )?;
+            let _ = ro_db.inbound_totals()?;
+            drop(ro_db);
+
+            // Fast-path open_postgres (schema_version == "2") must NOT acquire any table lock
+            let fast_db = Database::open_postgres(&timeout_url, dir.path())?;
+            let _ = fast_db.inbound_totals()?;
+            drop(fast_db);
+
+            // Simulate v0.1.9 schema upgrade (schema_version missing, columns already present):
+            // information_schema check must skip ALTER TABLE so lock_timeout=500ms still passes!
+            db.backend.execute(
+                "DELETE FROM settings WHERE key = 'schema_version'",
+                sql_params![],
+            )?;
+            let upgraded_db = Database::open_postgres(&timeout_url, dir.path())?;
+            let _ = upgraded_db.inbound_totals()?;
+            drop(upgraded_db);
+
+            let _ = done_tx.send(());
+            reader_handle
+                .join()
+                .map_err(|_| anyhow!("reader thread panicked"))??;
+        }
+
+        // (b) Atomic PG `restore_from_bytes` with concurrent writer:
+        //     EVERY committed write MUST appear in EITHER live PG OR `pre-restore-*.db` (0 lost writes!).
+        {
+            // Restore clean baseline first so `inbounds` isn't 10k rows during concurrent restore test
+            let _ = db.restore_from_bytes(&pg_snapshot_bytes)?;
+            let base_snap = db.backup_snapshot()?;
+
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let committed_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let stop_w = stop.clone();
+            let count_w = committed_count.clone();
+            let writer_url = url.clone();
+            let writer_dir = dir.path().to_path_buf();
+            let writer_handle = std::thread::spawn(move || -> Result<Vec<String>> {
+                let wdb = Database::open_postgres(&writer_url, &writer_dir)?;
+                let mut committed = Vec::new();
+                let mut i = 0usize;
+                while !stop_w.load(std::sync::atomic::Ordering::Relaxed) {
+                    let key = format!("restore_race_key_{i}");
+                    let val = format!("v{i}");
+                    if wdb.set_setting_kv(&key, &val).is_ok() {
+                        committed.push(key);
+                        count_w.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    i += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Ok(committed)
+            });
+
+            // Let a few writes commit before starting restore
+            let wait_start = std::time::Instant::now();
+            while committed_count.load(std::sync::atomic::Ordering::Relaxed) < 3
+                && wait_start.elapsed() < std::time::Duration::from_secs(3)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let pre_race_name = db.restore_from_bytes(&base_snap)?;
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let committed_keys = writer_handle
+                .join()
+                .map_err(|_| anyhow!("writer thread panicked"))??;
+            assert!(
+                committed_keys.len() >= 3,
+                "expected concurrent writes during restore test, got {}",
+                committed_keys.len()
+            );
+
+            let live_keys: HashSet<String> = db
+                .backend
+                .query_all(
+                    "SELECT key FROM settings WHERE key LIKE 'restore_race_key_%'",
+                    sql_params![],
+                )?
+                .into_iter()
+                .map(|r| r.get_string(0))
+                .collect::<Result<_>>()?;
+            let pre_db = Database::open(
+                &dir.path().join("backups").join(&pre_race_name),
+                dir.path(),
+            )?;
+            let pre_keys: HashSet<String> = pre_db
+                .backend
+                .query_all(
+                    "SELECT key FROM settings WHERE key LIKE 'restore_race_key_%'",
+                    sql_params![],
+                )?
+                .into_iter()
+                .map(|r| r.get_string(0))
+                .collect::<Result<_>>()?;
+            for k in &committed_keys {
+                assert!(
+                    live_keys.contains(k) || pre_keys.contains(k),
+                    "committed write '{k}' vanished from BOTH live PG and pre-restore backup!"
+                );
+            }
+            println!(
+                "PG 18.6 atomic restore concurrency check passed: {} committed writes (in_pre={}, in_live={})",
+                committed_keys.len(),
+                pre_keys.len(),
+                live_keys.len()
+            );
+        }
+
+        // (c) Multi-instance concurrent TOTP & recovery code race on PG:
+        //     Two independent DB connections racing with the identical code -> strictly 1 succeeds!
+        {
+            let (secret, _, _) = db.begin_totp_setup()?;
+            let step = Utc::now().timestamp().div_euclid(30) as u64;
+            let secret_bytes = crate::totp::decode_base32(&secret)?;
+            let init_code =
+                crate::totp::format_totp_code(crate::totp::compute_totp_at_step(&secret_bytes, step));
+            let recovery = db.enable_totp("pgpass123", &init_code)?;
+
+            // Set last_used_step to step - 2 so `step` is freshly usable for the concurrent race
+            db.set_setting_kv("totp_last_used_step", &(step.saturating_sub(2)).to_string())?;
+            let fresh_code =
+                crate::totp::format_totp_code(crate::totp::compute_totp_at_step(&secret_bytes, step));
+
+            let barrier1 = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let mut totp_handles = Vec::new();
+            for _ in 0..2 {
+                let u = url.clone();
+                let d = dir.path().to_path_buf();
+                let b = barrier1.clone();
+                let c = fresh_code.clone();
+                totp_handles.push(std::thread::spawn(move || -> Result<TotpVerifyOutcome> {
+                    let inst = Database::open_postgres(&u, &d)?;
+                    b.wait();
+                    inst.verify_login_totp(&c)
+                }));
+            }
+            let totp_results: Vec<TotpVerifyOutcome> = totp_handles
+                .into_iter()
+                .map(|h| h.join().map_err(|_| anyhow!("totp race thread panicked"))?)
+                .collect::<Result<_>>()?;
+            let totp_ok = totp_results
+                .iter()
+                .filter(|r| matches!(r, TotpVerifyOutcome::ValidTotp))
+                .count();
+            assert_eq!(
+                totp_ok, 1,
+                "concurrent TOTP race must accept strictly once, got: {totp_results:?}"
+            );
+
+            // Now race the identical single-use recovery code across 2 independent PG connections
+            let barrier2 = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let mut rec_handles = Vec::new();
+            for _ in 0..2 {
+                let u = url.clone();
+                let d = dir.path().to_path_buf();
+                let b = barrier2.clone();
+                let rc = recovery[0].clone();
+                rec_handles.push(std::thread::spawn(move || -> Result<TotpVerifyOutcome> {
+                    let inst = Database::open_postgres(&u, &d)?;
+                    b.wait();
+                    inst.verify_login_totp(&rc)
+                }));
+            }
+            let rec_results: Vec<TotpVerifyOutcome> = rec_handles
+                .into_iter()
+                .map(|h| h.join().map_err(|_| anyhow!("recovery race thread panicked"))?)
+                .collect::<Result<_>>()?;
+            let rec_ok = rec_results
+                .iter()
+                .filter(|r| matches!(r, TotpVerifyOutcome::ValidRecovery { .. }))
+                .count();
+            assert_eq!(
+                rec_ok, 1,
+                "concurrent recovery code race must accept strictly once, got: {rec_results:?}"
+            );
+            assert_eq!(db.get_totp_status()?, (true, 7));
+        }
+
+        // (d) Direct streaming backup_to_file + indexed client/subscription usage queries on PG
+        {
+            let streamed_path = dir.path().join("streamed-pg.db");
+            let sz = db.backup_to_file(&streamed_path)?;
+            assert!(sz > 4096);
+            let reopened_sqlite = Database::open(&streamed_path, dir.path())?;
+            assert_eq!(reopened_sqlite.get_settings()?.public_host, "pg.example.com");
+
+            let client_idx_cnt = db
+                .backend
+                .query_one(
+                    "SELECT COUNT(*) FROM pg_indexes
+                     WHERE tablename = 'clients'
+                       AND indexname IN ('idx_clients_uuid_lower', 'idx_clients_password')",
+                    sql_params![],
+                )?
+                .get_i64(0)?;
+            assert_eq!(client_idx_cnt, 2);
+
+            let sub_usage = db.local_subscription_usage("all")?;
+            assert!(sub_usage.matched_nodes >= 1);
+            assert!(db.find_client_usage_by_credential("nonexistent-cred-12345")?.is_none());
+        }
+
         // Drop `db` before `temp_pg` drops so the isolated temp database closes cleanly
         drop(db);
+        Ok(())
+    }
+
+    #[test]
+    fn sqlite_backup_to_file_tgbot_pruning_and_indexed_sub_usage() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("panel.db");
+        let db = Database::open(&db_path, dir.path())?;
+
+        // Invalid driver in DbConfig must fail loudly (never silently fall back to SQLite)
+        let bad_cfg = DbConfig {
+            driver: "postgress".to_string(),
+            url: "postgres://user:pass@127.0.0.1:5432/db".to_string(),
+        };
+        assert!(Database::open_with_config(dir.path(), &bad_cfg).is_err());
+        assert!(Database::open_readonly_with_config(dir.path(), &bad_cfg).is_err());
+
+        // Create inbound with known UUID & password and verify indexed usage helpers
+        let ib = db.create_inbound(serde_json::from_value(json!({
+            "protocol": "anytls",
+            "remark": "sub-usage-node",
+            "port": 28888,
+            "total_quota_bytes": 100000,
+            "clients": [
+                {"name": "alice", "uuid": "AAAABBBB-CCCC-DDDD-EEEE-FFFFFFFF0001", "password": "pw-alice-secret", "sub_id": "vip"}
+            ]
+        }))?)?;
+        db.add_traffic_deltas(&HashMap::from([(ib.tag.clone(), (1234, 5678))]), None)?;
+
+        let usage = db.local_subscription_usage("vip")?;
+        assert_eq!(usage.matched_nodes, 1);
+        assert_eq!(usage.up_bytes, 1234);
+        assert_eq!(usage.down_bytes, 5678);
+        assert_eq!(usage.total_quota_bytes, 100000);
+
+        let by_uuid = db
+            .find_client_usage_by_credential("aaaabbbb-cccc-dddd-eeee-ffffffff0001")?
+            .expect("case-insensitive UUID match");
+        assert_eq!(by_uuid.client_name, "alice");
+        assert_eq!(by_uuid.up_bytes + by_uuid.down_bytes, 6912);
+
+        let by_pw = db
+            .find_client_usage_by_credential("pw-alice-secret")?
+            .expect("exact password match");
+        assert_eq!(by_pw.client_name, "alice");
+        assert!(db.find_client_usage_by_credential("does-not-exist-999")?.is_none());
+
+        // Stream backup_to_file directly to disk & verify tgbot- backups are pruned with auto-/manual-
+        let direct_path = dir.path().join("direct-stream.db");
+        assert!(db.backup_to_file(&direct_path)? > 4096);
+        let direct_db = Database::open(&direct_path, dir.path())?;
+        assert_eq!(direct_db.list_inbounds()?.len(), 1);
+
+        let (_, pre_path) = crate::ops_util::create_local_backup_file(&db, "pre-restore", None)?;
+        assert!(pre_path.is_file());
+        let _ = crate::ops_util::create_local_backup_file(&db, "tgbot", None)?;
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let _ = crate::ops_util::create_local_backup_file(&db, "tgbot", None)?;
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let _ = crate::ops_util::create_local_backup_file(&db, "auto", None)?;
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let _ = crate::ops_util::create_local_backup_file(&db, "manual", Some(2))?;
+
+        let remaining = crate::ops_util::list_local_backups(dir.path())?;
+        let managed_cnt = remaining
+            .iter()
+            .filter(|b| crate::ops_util::is_managed_backup_filename(&b.filename))
+            .count();
+        assert_eq!(managed_cnt, 2, "expected managed backups (incl. tgbot-) pruned to 2, got: {remaining:?}");
+        assert!(
+            remaining.iter().any(|b| b.filename.starts_with("pre-restore-")),
+            "pre-restore safety backups must NOT be pruned"
+        );
         Ok(())
     }
 }

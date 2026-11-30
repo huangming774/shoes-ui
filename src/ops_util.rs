@@ -83,17 +83,25 @@ pub fn list_local_backups(data_dir: &Path) -> Result<Vec<BackupEntry>> {
     Ok(entries.into_iter().map(|(_, entry)| entry).collect())
 }
 
+pub const MANAGED_BACKUP_PREFIXES: &[&str] = &["auto-", "manual-", "tgbot-"];
+
+pub fn is_managed_backup_filename(filename: &str) -> bool {
+    MANAGED_BACKUP_PREFIXES
+        .iter()
+        .any(|prefix| filename.starts_with(prefix))
+}
+
 pub fn prune_old_backups(data_dir: &Path, retain_count: usize) -> Result<usize> {
     if retain_count == 0 {
         return Ok(0);
     }
     let list = list_local_backups(data_dir)?;
-    let auto_list: Vec<BackupEntry> = list
+    let managed_list: Vec<BackupEntry> = list
         .into_iter()
-        .filter(|b| b.filename.starts_with("auto-") || b.filename.starts_with("manual-"))
+        .filter(|b| is_managed_backup_filename(&b.filename))
         .collect();
     let mut removed = 0usize;
-    for old in auto_list.into_iter().skip(retain_count) {
+    for old in managed_list.into_iter().skip(retain_count) {
         let p = backups_dir(data_dir).join(&old.filename);
         if std::fs::remove_file(&p).is_ok() {
             removed += 1;
@@ -102,14 +110,15 @@ pub fn prune_old_backups(data_dir: &Path, retain_count: usize) -> Result<usize> 
     Ok(removed)
 }
 
-pub fn create_local_backup(
+/// Streams a database snapshot directly into `<data_dir>/backups/<prefix>-*.db` without
+/// buffering the full database in memory, then prunes old managed backups if `retain_count` is set.
+pub fn create_local_backup_file(
     db: &Database,
     prefix: &str,
     retain_count: Option<usize>,
-) -> Result<(BackupEntry, Vec<u8>)> {
+) -> Result<(BackupEntry, PathBuf)> {
     let dir = backups_dir(&db.data_dir);
     std::fs::create_dir_all(&dir)?;
-    let bytes = db.backup_snapshot()?;
     let stamp = Utc::now().format("%Y%m%d-%H%M%S%.9f");
     let safe_prefix: String = prefix
         .chars()
@@ -123,12 +132,7 @@ pub fn create_local_backup(
     let filename = format!("{safe_prefix}-shoes-panel-{stamp}-{}.db", uuid::Uuid::new_v4());
     let final_path = dir.join(&filename);
 
-    let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
-    tmp.write_all(&bytes)?;
-    tmp.flush()?;
-    set_private_file_permissions(tmp.path());
-    tmp.persist_noclobber(&final_path)
-        .map_err(|e| anyhow!("failed to persist backup {}: {}", final_path.display(), e.error))?;
+    let size_bytes = db.backup_to_file(&final_path)?;
     set_private_file_permissions(&final_path);
 
     if let Some(keep) = retain_count {
@@ -137,9 +141,20 @@ pub fn create_local_backup(
 
     let entry = BackupEntry {
         filename,
-        size_bytes: bytes.len() as u64,
+        size_bytes,
         modified_at: Utc::now().timestamp(),
     };
+    Ok((entry, final_path))
+}
+
+pub fn create_local_backup(
+    db: &Database,
+    prefix: &str,
+    retain_count: Option<usize>,
+) -> Result<(BackupEntry, Vec<u8>)> {
+    let (entry, final_path) = create_local_backup_file(db, prefix, retain_count)?;
+    let bytes = std::fs::read(&final_path)
+        .with_context(|| format!("failed to read created backup {}", final_path.display()))?;
     Ok((entry, bytes))
 }
 
@@ -283,8 +298,13 @@ pub fn spawn_auto_backup_loop(state: Arc<AppState>) {
 
                     if now - latest_auto_ts >= interval_secs {
                         let retain = settings.auto_backup_retain_count.clamp(1, 100) as usize;
-                        match create_local_backup(&state.db, "auto", Some(retain)) {
-                            Ok((entry, bytes)) => {
+                        let db_clone = state.db.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            create_local_backup_file(&db_clone, "auto", Some(retain))
+                        })
+                        .await
+                        {
+                            Ok(Ok((entry, backup_path))) => {
                                 tracing::info!(
                                     "Created scheduled backup '{}' ({} bytes)",
                                     entry.filename,
@@ -294,40 +314,54 @@ pub fn spawn_auto_backup_loop(state: Arc<AppState>) {
                                     && !settings.tg_bot_token.trim().is_empty()
                                     && !settings.tg_chat_id.trim().is_empty()
                                 {
-                                    let host = if !settings.public_host.trim().is_empty() {
-                                        settings.public_host.clone()
-                                    } else {
-                                        state.get_detected_public_ip()
-                                    };
-                                    let caption = build_backup_caption(&state.db, &host);
-                                    let base_opt = if settings.tg_bot.api_base_url.trim().is_empty()
-                                    {
-                                        None
-                                    } else {
-                                        Some(settings.tg_bot.api_base_url.as_str())
-                                    };
-                                    match send_backup_to_telegram(
-                                        base_opt,
-                                        &settings.tg_bot_token,
-                                        &settings.tg_chat_id,
-                                        &entry.filename,
-                                        &bytes,
-                                        &caption,
-                                    )
-                                    .await
-                                    {
-                                        Ok(cnt) => tracing::info!(
-                                            "Sent scheduled backup '{}' to {cnt} Telegram chat(s)",
-                                            entry.filename
-                                        ),
+                                    match tokio::fs::read(&backup_path).await {
+                                        Ok(bytes) => {
+                                            let host = if !settings.public_host.trim().is_empty() {
+                                                settings.public_host.clone()
+                                            } else {
+                                                state.get_detected_public_ip()
+                                            };
+                                            let caption = build_backup_caption(&state.db, &host);
+                                            let base_opt = if settings
+                                                .tg_bot
+                                                .api_base_url
+                                                .trim()
+                                                .is_empty()
+                                            {
+                                                None
+                                            } else {
+                                                Some(settings.tg_bot.api_base_url.as_str())
+                                            };
+                                            match send_backup_to_telegram(
+                                                base_opt,
+                                                &settings.tg_bot_token,
+                                                &settings.tg_chat_id,
+                                                &entry.filename,
+                                                &bytes,
+                                                &caption,
+                                            )
+                                            .await
+                                            {
+                                                Ok(cnt) => tracing::info!(
+                                                    "Sent scheduled backup '{}' to {cnt} Telegram chat(s)",
+                                                    entry.filename
+                                                ),
+                                                Err(e) => tracing::warn!(
+                                                    "Scheduled Telegram backup delivery failed: {e}"
+                                                ),
+                                            }
+                                        }
                                         Err(e) => tracing::warn!(
-                                            "Scheduled Telegram backup delivery failed: {e}"
+                                            "Failed to read scheduled backup for Telegram upload: {e}"
                                         ),
                                     }
                                 }
                             }
-                            Err(e) => {
+                            Ok(Err(e)) => {
                                 tracing::warn!("Scheduled local backup failed: {e}");
+                            }
+                            Err(e) => {
+                                tracing::warn!("Scheduled local backup worker failed: {e}");
                             }
                         }
                     }

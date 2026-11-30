@@ -649,6 +649,8 @@ export default {
     tgBotSection: 'Telegram Proactive Alerts & Interactive Ops Bot',
     tgInteractiveEnable: 'Enable interactive Telegram Ops Bot (long-polling, no webhook port needed)',
     tgInteractiveHint: 'Commands: /status, /cluster, /inbounds, /find, /sub, /reload_shoes, /restart_shoes, /backup, /id',
+    tgAdminUserIds: 'Admin User ID Allowlist (for interactive commands)',
+    tgAdminUserIdsHint: 'Enter personal numeric Telegram User IDs allowed to run admin commands (positive integers, comma-separated; send /id to check). When empty, only positive private IDs from Chat ID above are inherited; alert groups (negative IDs) never grant admin/backup access, and /backup requires private DM.',
     tgPublicSubQuery: 'Allow non-admin users to self-query usage via /sub <token_or_uuid>',
     tgApiBaseUrl: 'Custom Telegram API Base URL (optional)',
     tgAlertsLabel: 'Push proactive alerts to admin Chat IDs:',
