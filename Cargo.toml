@@ -1,6 +1,6 @@
 [package]
 name = "shoes-panel"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2021"
 description = "Unofficial 3x-ui style web management panel for cfal/shoes multi-protocol proxy server"
 license = "Apache-2.0"
@@ -34,12 +34,15 @@ serde_yaml = "0.9"
 sysinfo = "0.33"
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
+tokio-postgres = "0.7"
+tokio-postgres-rustls = "0.13"
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "compression-gzip", "limit"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 uuid = { version = "1", features = ["v4", "fast-rng"] }
+webpki-roots = "1"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 
 [profile.release]

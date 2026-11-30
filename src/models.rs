@@ -1311,6 +1311,58 @@ fn default_backup_retain_count() -> u64 {
     7
 }
 
+fn default_resource_threshold_pct() -> u8 {
+    90
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TelegramBotConfig {
+    /// Enable long-polling interactive Telegram Bot commands (/status, /cluster, /inbounds, /find, /sub, /backup, etc.)
+    pub interactive_enabled: bool,
+    /// Allow non-admin users to query ONLY their own subscription usage via `/sub <token>`
+    pub allow_public_sub_query: bool,
+    /// Send alert on successful admin web login
+    pub notify_login_success: bool,
+    /// Send alert on failed admin web login / brute-force lockout
+    #[serde(default = "default_true")]
+    pub notify_login_failure: bool,
+    /// Send alert when a mounted remote cluster VPS goes offline or recovers online
+    #[serde(default = "default_true")]
+    pub notify_cluster_status: bool,
+    /// Send alert when an inbound/client hits traffic quota or expires and gets auto-disabled
+    #[serde(default = "default_true")]
+    pub notify_quota_expiry: bool,
+    /// Send alert when host CPU / Memory / Disk stays above threshold
+    pub notify_resource_load: bool,
+    #[serde(default = "default_resource_threshold_pct")]
+    pub cpu_threshold_pct: u8,
+    #[serde(default = "default_resource_threshold_pct")]
+    pub mem_threshold_pct: u8,
+    #[serde(default = "default_resource_threshold_pct")]
+    pub disk_threshold_pct: u8,
+    /// Optional custom Telegram Bot API base URL (e.g. Cloudflare Worker proxy; empty = https://api.telegram.org)
+    pub api_base_url: String,
+}
+
+impl Default for TelegramBotConfig {
+    fn default() -> Self {
+        Self {
+            interactive_enabled: false,
+            allow_public_sub_query: false,
+            notify_login_success: false,
+            notify_login_failure: true,
+            notify_cluster_status: true,
+            notify_quota_expiry: true,
+            notify_resource_load: false,
+            cpu_threshold_pct: 90,
+            mem_threshold_pct: 90,
+            disk_threshold_pct: 90,
+            api_base_url: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PanelSettings {
     pub panel_listen: String,
@@ -1339,6 +1391,8 @@ pub struct PanelSettings {
     pub tg_chat_id: String,
     #[serde(default)]
     pub tg_backup_enabled: bool,
+    #[serde(default)]
+    pub tg_bot: TelegramBotConfig,
     #[serde(default)]
     pub core_global: CoreGlobalSettings,
     #[serde(default)]

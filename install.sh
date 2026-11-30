@@ -874,14 +874,16 @@ echo " 14) 彻底卸载面板 (Uninstall)"
 echo " 15) TCP 拥塞控制 / 加速管理 (BBRv1 / BBR Plus / 魔改 BBR / PCC / Vivace)"
 echo " 16) 更新 s-ui 管理脚本"
 echo " 17) 同时更新脚本、面板和内核"
+echo " 18) 二步验证管理 (查看状态 / 紧急关闭登录 2FA)"
+echo " 19) 数据库引擎管理 (查看状态 / 切换或迁移 SQLite ↔ PostgreSQL)"
 echo "  0) 退出 (Exit)"
 echo "=========================================="
 if [[ "${1:-}" == "tcp" || "${1:-}" == "bbr" ]]; then
   choice=15
 else
-  read -rp "请选择 [0-17]: " choice
+  read -rp "请选择 [0-19]: " choice
 fi
-if [[ "$choice" =~ ^(11|12|14|15|16|17)$ ]]; then
+if [[ "$choice" =~ ^(11|12|14|15|16|17|19)$ ]]; then
   (( EUID == 0 )) || { echo "请使用 sudo s-ui" >&2; exit 1; }
   exec 9>/run/lock/s-ui-maintenance.lock
   flock -n 9 || { echo "另一个维护操作正在运行" >&2; exit 1; }
@@ -990,6 +992,64 @@ case "$choice" in
   15) manage_tcp_cc ;;
   16) update_components script ;;
   17) update_components script panel core ;;
+  18)
+    echo "------------------------------------------"
+    "$PANEL_BIN" totp status --data-dir "$DATA_DIR"
+    echo "------------------------------------------"
+    echo "  1) 紧急关闭登录二步验证 (Disable 2FA / TOTP)"
+    echo "  0) 返回"
+    echo "------------------------------------------"
+    read -rp "请选择 [0-1]: " totp_c
+    if [[ "$totp_c" == "1" ]]; then
+      "$PANEL_BIN" totp disable --data-dir "$DATA_DIR"
+    fi
+    ;;
+  19)
+    echo "------------------------------------------"
+    "$PANEL_BIN" db status --data-dir "$DATA_DIR" || true
+    echo "------------------------------------------"
+    echo "  1) 切换至 PostgreSQL (可选择自动迁移现有 SQLite 数据)"
+    echo "  2) 切回 SQLite (可选择自动迁移现有 PostgreSQL 数据)"
+    echo "  0) 返回"
+    echo "------------------------------------------"
+    read -rp "请选择 [0-2]: " db_c
+    case "$db_c" in
+      1)
+        read -rp "请输入 PostgreSQL 连接串 (如 postgres://user:pass@127.0.0.1:5432/shoesui): " pg_url
+        if [[ -n "$pg_url" ]]; then
+          read -rp "是否将当前 SQLite 数据无损迁移到 PostgreSQL？[Y/n]: " do_mig
+          cmd=("$PANEL_BIN" db use-postgres --url "$pg_url" --data-dir "$DATA_DIR")
+          if [[ ! "$do_mig" =~ ^[Nn]$ ]]; then
+            cmd+=(--migrate)
+          fi
+          systemctl stop shoes-panel >/dev/null 2>&1 || true
+          if "${cmd[@]}"; then
+            systemctl start shoes-panel
+            "$PANEL_BIN" db status --data-dir "$DATA_DIR"
+          else
+            systemctl start shoes-panel >/dev/null 2>&1 || true
+            echo "切换 PostgreSQL 失败，已恢复原服务运行。" >&2
+          fi
+        fi
+        ;;
+      2)
+        read -rp "是否将当前 PostgreSQL 数据无损迁回 SQLite？[Y/n]: " do_mig
+        cmd=("$PANEL_BIN" db use-sqlite --data-dir "$DATA_DIR")
+        if [[ ! "$do_mig" =~ ^[Nn]$ ]]; then
+          cmd+=(--migrate)
+        fi
+        systemctl stop shoes-panel >/dev/null 2>&1 || true
+        if "${cmd[@]}"; then
+          systemctl start shoes-panel
+          "$PANEL_BIN" db status --data-dir "$DATA_DIR"
+        else
+          systemctl start shoes-panel >/dev/null 2>&1 || true
+          echo "切回 SQLite 失败，已恢复原服务运行。" >&2
+        fi
+        ;;
+      *) exit 0 ;;
+    esac
+    ;;
   *) exit 0 ;;
 esac
 EOF
@@ -1014,7 +1074,7 @@ setup_systemd() {
   cat >"$SERVICE_FILE" <<EOF
 [Unit]
 Description=Shoes Panel - Multi-Protocol Proxy Management Panel for cfal/shoes
-After=network.target network-online.target
+After=network.target network-online.target postgresql.service
 Wants=network-online.target
 
 [Service]
@@ -1036,9 +1096,249 @@ EOF
   systemctl enable shoes-panel >/dev/null 2>&1 || true
 }
 
+url_encode_pg_component() {
+  local raw="$1" out="" i ch hex
+  local LC_ALL=C
+  for ((i = 0; i < ${#raw}; i++)); do
+    ch="${raw:i:1}"
+    case "$ch" in
+      [a-zA-Z0-9.~_-]) out+="$ch" ;;
+      *)
+        printf -v hex '%%%02X' "'$ch"
+        out+="$hex"
+        ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+PG_CREATED_CRED_NOTE=""
+
+diagnose_pg_connect_error() {
+  local err_msg="$1"
+  echo -e "${RED}>>> PostgreSQL 连接测试失败：${NC}" >&2
+  echo -e "    ${err_msg}" >&2
+  if grep -qiE 'database .* does not exist' <<< "$err_msg"; then
+    echo -e "${YELLOW}    排障提示：目标数据库尚未创建，请先在 PostgreSQL 中执行：${NC}" >&2
+    echo -e "      CREATE USER shoesui WITH PASSWORD '你的密码';" >&2
+    echo -e "      CREATE DATABASE shoesui OWNER shoesui;" >&2
+    echo -e "      GRANT ALL ON SCHEMA public TO shoesui;" >&2
+  elif grep -qiE 'password authentication failed|no pg_hba\.conf entry|ident' <<< "$err_msg"; then
+    echo -e "${YELLOW}    排障提示：用户名/密码错误，或 pg_hba.conf 未放行当前 IP/认证方式（建议设为 scram-sha-256 或 md5）。${NC}" >&2
+  elif grep -qiE 'refused|timed out|deadline|lookup|unreachable' <<< "$err_msg"; then
+    echo -e "${YELLOW}    排障提示：无法连通目标主机/端口，请检查 PostgreSQL 服务是否运行、listen_addresses 及防火墙/安全组。${NC}" >&2
+  elif grep -qiE 'ssl|tls|certificate|handshake' <<< "$err_msg"; then
+    echo -e "${YELLOW}    排障提示：TLS 握手失败。本机/内网可加 ?sslmode=disable；云数据库(RDS/Neon/Supabase)请用 ?sslmode=require 或 ?sslmode=verify-full。${NC}" >&2
+  fi
+}
+
+setup_local_postgresql() {
+  echo -e "${CYAN}>>> 正在检测 / 安装本机 PostgreSQL 服务...${NC}"
+  if ! command -v psql >/dev/null 2>&1; then
+    if command -v apt-get >/dev/null 2>&1; then
+      apt-get update -y >/dev/null 2>&1 || true
+      DEBIAN_FRONTEND=noninteractive apt-get install -y postgresql postgresql-contrib || \
+        DEBIAN_FRONTEND=noninteractive apt-get install -y postgresql
+    elif command -v dnf >/dev/null 2>&1; then
+      dnf install -y postgresql-server postgresql
+      if [[ ! -f /var/lib/pgsql/data/PG_VERSION ]]; then
+        postgresql-setup --initdb || true
+      fi
+    elif command -v yum >/dev/null 2>&1; then
+      yum install -y postgresql-server postgresql
+      if [[ ! -f /var/lib/pgsql/data/PG_VERSION ]]; then
+        postgresql-setup initdb || true
+      fi
+    else
+      echo -e "${RED}当前包管理器不支持自动安装 PostgreSQL，请先手动安装后选择“连接已有 PostgreSQL”。${NC}" >&2
+      return 1
+    fi
+  fi
+
+  # On RHEL/Rocky/Alma, ensure 127.0.0.1/32 uses password auth instead of ident
+  local hba
+  for hba in /var/lib/pgsql/data/pg_hba.conf /etc/postgresql/*/main/pg_hba.conf; do
+    if [[ -f "$hba" ]] && grep -Eq '^host[[:space:]]+all[[:space:]]+all[[:space:]]+127\.0\.0\.1/32[[:space:]]+ident' "$hba"; then
+      sed -i -E 's/^(host[[:space:]]+all[[:space:]]+all[[:space:]]+127\.0\.0\.1\/32[[:space:]]+)ident/\1scram-sha-256/' "$hba"
+    fi
+  done
+
+  systemctl enable --now postgresql >/dev/null 2>&1 || systemctl start postgresql || true
+  systemctl reload postgresql >/dev/null 2>&1 || true
+
+  local def_pg_db="${PG_DB:-shoesui}"
+  local def_pg_user="${PG_USER:-shoesui}"
+  local def_pg_pass="${PG_PASS:-$(rand_str 16)}"
+
+  local pg_db pg_user pg_pass
+  pg_db="$(prompt_tty "PostgreSQL 数据库名 [回车默认 ${def_pg_db}]: " "$def_pg_db")"
+  pg_user="$(prompt_tty "PostgreSQL 用户名 [回车默认 ${def_pg_user}]: " "$def_pg_user")"
+  pg_pass="$(prompt_tty "PostgreSQL 密码 [回车随机生成 ${def_pg_pass}]: " "$def_pg_pass")"
+
+  if [[ ! "$pg_db" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
+    echo -e "${YELLOW}数据库名仅支持字母/数字/下划线，已回退为 ${def_pg_db}${NC}"
+    pg_db="$def_pg_db"
+  fi
+  if [[ ! "$pg_user" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
+    echo -e "${YELLOW}用户名仅支持字母/数字/下划线，已回退为 ${def_pg_user}${NC}"
+    pg_user="$def_pg_user"
+  fi
+  if [[ -z "$pg_pass" ]]; then
+    pg_pass="$def_pg_pass"
+  fi
+
+  local pg_pass_sql="${pg_pass//\'/\'\'}"
+  echo -e "${CYAN}>>> 正在初始化 PostgreSQL 角色 (${pg_user}) 与数据库 (${pg_db})...${NC}"
+  su - postgres -c "psql -v ON_ERROR_STOP=1" <<SQL >/dev/null
+DO \$shoes_init\$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${pg_user}') THEN
+    EXECUTE format('CREATE ROLE %I WITH LOGIN PASSWORD %L', '${pg_user}', '${pg_pass_sql}');
+  ELSE
+    EXECUTE format('ALTER ROLE %I WITH LOGIN PASSWORD %L', '${pg_user}', '${pg_pass_sql}');
+  END IF;
+END
+\$shoes_init\$;
+SQL
+  if ! su - postgres -c "psql -tAc \"SELECT 1 FROM pg_database WHERE datname='${pg_db}'\"" | grep -qx 1; then
+    su - postgres -c "psql -v ON_ERROR_STOP=1 -c \"CREATE DATABASE \\\"${pg_db}\\\" OWNER \\\"${pg_user}\\\";\"" >/dev/null
+  fi
+  su - postgres -c "psql -d \"${pg_db}\" -v ON_ERROR_STOP=1 -c \"GRANT ALL ON SCHEMA public TO \\\"${pg_user}\\\"; ALTER DATABASE \\\"${pg_db}\\\" OWNER TO \\\"${pg_user}\\\";\"" >/dev/null
+
+  local enc_user enc_pass pg_url
+  enc_user="$(url_encode_pg_component "$pg_user")"
+  enc_pass="$(url_encode_pg_component "$pg_pass")"
+  pg_url="postgres://${enc_user}:${enc_pass}@127.0.0.1:5432/${pg_db}"
+
+  local pg_err=""
+  if pg_err="$("$PANEL_BIN" db use-postgres --url "$pg_url" --data-dir "$DATA_DIR" 2>&1)"; then
+    PG_CREATED_CRED_NOTE="用户: ${pg_user} | 库名: ${pg_db} | 密码: ${pg_pass} (已写入 ${DATA_DIR}/database.json，权限 0600)"
+    echo -e "${GREEN}>>> 本机 PostgreSQL 初始化完成！数据库: ${pg_db}，用户: ${pg_user}${NC}"
+    return 0
+  else
+    diagnose_pg_connect_error "$pg_err"
+    return 1
+  fi
+}
+
+configure_database_fresh() {
+  local pref="${DB_DRIVER:-}"
+  if [[ -n "${DB_URL:-}" ]]; then
+    echo -e "${CYAN}>>> 检测到环境变量 DB_URL，正在配置数据库后端...${NC}"
+    "$PANEL_BIN" db use-postgres --url "$DB_URL" --data-dir "$DATA_DIR"
+    return 0
+  fi
+
+  local choice="1"
+  if [[ "$pref" == "postgres" || "$pref" == "postgresql" ]]; then
+    choice="2"
+  elif [[ "$pref" == "sqlite" ]]; then
+    choice="1"
+  else
+    echo ""
+    echo -e "${CYAN}请选择面板数据库引擎 Database Engine:${NC}"
+    echo "  1) SQLite     — 默认，轻量单文件，零外部依赖，开箱即用"
+    echo "  2) PostgreSQL — 支持本机自动建库或连接已有/云端 PostgreSQL 服务"
+    choice="$(prompt_tty "请选择数据库引擎 [1-2，回车默认 1 (SQLite)]: " "1")"
+  fi
+
+  if [[ "$choice" != "2" ]]; then
+    echo -e "${GREEN}>>> 已选择默认数据库引擎: SQLite (${DATA_DIR}/panel.db)${NC}"
+    return 0
+  fi
+
+  echo ""
+  local has_psql=0 pg_running=0
+  command -v psql >/dev/null 2>&1 && has_psql=1
+  if systemctl is-active --quiet postgresql 2>/dev/null || is_port_in_use 5432; then
+    pg_running=1
+  fi
+  if [[ $pg_running -eq 1 && $has_psql -eq 1 ]]; then
+    echo -e "${GREEN}>>> 检测到本机 PostgreSQL 已安装且正在运行（5432 端口活跃）${NC}"
+    echo -e "    提示：选 1 将直接在本机 PG 中新建独立库和账号，不会覆盖或影响已有数据库。"
+  elif [[ $has_psql -eq 1 ]]; then
+    echo -e "${CYAN}>>> 检测到本机已安装 PostgreSQL（当前未运行），选 1 将自动启动并新建独立库和账号。${NC}"
+  else
+    echo -e "${CYAN}>>> 未检测到本机 PostgreSQL，选 1 将自动安装 PostgreSQL 服务并初始化独立库和账号。${NC}"
+  fi
+
+  echo "  1) 本机 PostgreSQL 自动配置 (自动安装/启动服务并创建独立数据库与账号)"
+  echo "  2) 连接已有 / 远程 PostgreSQL (Docker / 自建 PG / 云托管 RDS·Neon·Supabase)"
+  local pg_mode
+  pg_mode="$(prompt_tty "请选择 PostgreSQL 配置方式 [1-2，回车默认 1]: " "1")"
+
+  if [[ "$pg_mode" == "1" ]]; then
+    if setup_local_postgresql; then
+      return 0
+    fi
+    echo -e "${YELLOW}>>> 本机 PostgreSQL 自动配置失败，将回退使用默认 SQLite（安装完成后可随时运行 s-ui 选 19 切换）${NC}"
+    return 0
+  fi
+
+  echo ""
+  echo -e "${CYAN}>>> 连接已有 / 远程 PostgreSQL 指引：${NC}"
+  echo "    • 请确保目标数据库已存在（若尚未建库，可先执行 CREATE DATABASE shoesui;）"
+  echo "    • 本机/内网通常无需 TLS 参数（默认 prefer 自动协商）；云数据库建议选择 require 或 verify-full"
+  echo "    • 密码若含特殊符号（@ # : / % 等），分项填写时脚本会自动进行 URL 编码"
+
+  while true; do
+    echo ""
+    local raw_url
+    raw_url="$(prompt_tty "请输入完整 PostgreSQL URL (如 postgres://postgres:123@127.0.0.1:5432/shoesui，直接回车进入分项填写): " "")"
+    if [[ -z "$raw_url" ]]; then
+      local pg_host pg_port pg_db pg_user pg_pass ssl_c ssl_q="" enc_user enc_pass
+      pg_host="$(prompt_tty "PostgreSQL 主机 Host [回车默认 127.0.0.1]: " "127.0.0.1")"
+      pg_port="$(prompt_tty "PostgreSQL 端口 Port [回车默认 5432]: " "5432")"
+      pg_db="$(prompt_tty "PostgreSQL 数据库名 DB [回车默认 shoesui]: " "shoesui")"
+      pg_user="$(prompt_tty "PostgreSQL 用户名 User [回车默认 postgres]: " "postgres")"
+      pg_pass="$(prompt_tty "PostgreSQL 密码 Password: " "")"
+      echo "  TLS 加密模式 (sslmode):"
+      echo "    1) prefer      — 默认，优先 TLS 并兼容本机/内网无证书实例"
+      echo "    2) require     — 强制 TLS 加密（云数据库 RDS / Supabase / Neon 推荐）"
+      echo "    3) verify-full — 强制 TLS 并严格校验 CA 与域名"
+      echo "    4) disable     — 关闭加密（仅限本机 127.0.0.1 或内网专线）"
+      ssl_c="$(prompt_tty "请选择 TLS 模式 [1-4，回车默认 1]: " "1")"
+      case "$ssl_c" in
+        2) ssl_q="?sslmode=require" ;;
+        3) ssl_q="?sslmode=verify-full" ;;
+        4) ssl_q="?sslmode=disable" ;;
+        *) ssl_q="" ;;
+      esac
+      enc_user="$(url_encode_pg_component "$pg_user")"
+      enc_pass="$(url_encode_pg_component "$pg_pass")"
+      if [[ -n "$pg_pass" ]]; then
+        raw_url="postgres://${enc_user}:${enc_pass}@${pg_host}:${pg_port}/${pg_db}${ssl_q}"
+      else
+        raw_url="postgres://${enc_user}@${pg_host}:${pg_port}/${pg_db}${ssl_q}"
+      fi
+    fi
+
+    local pg_err=""
+    if pg_err="$("$PANEL_BIN" db use-postgres --url "$raw_url" --data-dir "$DATA_DIR" 2>&1)"; then
+      echo -e "${GREEN}>>> PostgreSQL 连接测试通过并已初始化全部 14 张表！${NC}"
+      return 0
+    fi
+
+    diagnose_pg_connect_error "$pg_err"
+    if [[ -n "${NONINTERACTIVE:-}" || ! -t 1 ]]; then
+      echo -e "${YELLOW}>>> 非交互模式下连接失败，已回退使用默认 SQLite。${NC}"
+      return 0
+    fi
+    echo ""
+    echo "  1) 重新输入 PostgreSQL 连接信息"
+    echo "  2) 改用默认 SQLite（安装完成后可随时运行 s-ui 选 19 切换并迁移）"
+    local retry_c
+    retry_c="$(prompt_tty "请选择 [1-2，回车默认 1]: " "1")"
+    if [[ "$retry_c" != "1" ]]; then
+      echo -e "${YELLOW}>>> 已回退使用默认 SQLite (${DATA_DIR}/panel.db)${NC}"
+      return 0
+    fi
+  done
+}
+
 configure_and_start() {
   local is_fresh=0
-  if [[ ! -f "${DATA_DIR}/panel.db" ]]; then
+  if [[ ! -f "${DATA_DIR}/panel.db" && ! -f "${DATA_DIR}/database.json" ]]; then
     is_fresh=1
   fi
 
@@ -1100,6 +1400,8 @@ configure_and_start() {
   }
 
   if [[ $is_fresh -eq 1 ]]; then
+    configure_database_fresh
+
     local def_port="${PANEL_PORT:-54321}"
     if is_port_in_use "$def_port"; then
       def_port="$((RANDOM % 30000 + 20000))"
@@ -1201,10 +1503,12 @@ configure_and_start() {
     init_user="$(echo "$info_out" | awk -F': ' '/Admin user   :/ {print $2}' | tr -d '[:space:]')"
   fi
 
-  local final_info final_scheme
+  local final_info final_scheme final_db
   final_info="$("$PANEL_BIN" info --data-dir "$DATA_DIR")"
   final_scheme="$(echo "$final_info" | awk -F': ' '/Scheme       :/ {print $2}' | tr -d '[:space:]')"
   final_scheme="${final_scheme:-http}"
+  final_db="$(echo "$final_info" | sed -n 's/^ *Database     : //p' | head -n 1)"
+  final_db="${final_db:-SQLite}"
 
   # Always normalize trailing slash for display & local probe
   local url_suffix="/"
@@ -1239,6 +1543,14 @@ configure_and_start() {
     echo -e "${GREEN}============================================================${NC}"
     echo -e "  面板访问地址 : ${CYAN}${final_scheme}://${url_host}:${final_port}${url_suffix}${NC}"
     echo -e "  SSL 加密状态 : ${GREEN}${ssl_note:-$final_scheme}${NC}"
+    echo -e "  数据库引擎   : ${GREEN}${final_db}${NC}"
+    if [[ -n "$PG_CREATED_CRED_NOTE" ]]; then
+      echo -e "  数据库凭据   : ${YELLOW}${PG_CREATED_CRED_NOTE}${NC}"
+    elif [[ "$final_db" == PostgreSQL* ]]; then
+      echo -e "  数据库配置   : ${CYAN}${DATA_DIR}/database.json${NC} (权限 0600，可用 s-ui 选 19 切换/迁移)"
+    elif [[ $is_fresh -eq 0 ]]; then
+      echo -e "  数据库迁移   : 可随时运行 ${CYAN}s-ui${NC} 选 19 无损迁移至 PostgreSQL"
+    fi
     echo -e "  节点公网地址 : ${GREEN}${pub_ip}${NC}"
     echo -e "  管理员用户名 : ${YELLOW}${init_user}${NC}"
     if [[ $is_fresh -eq 1 ]]; then

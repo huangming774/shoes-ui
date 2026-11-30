@@ -79,6 +79,7 @@ pub struct RuntimeMonitor {
     http: Client,
     telemetry: RwLock<SystemTelemetry>,
     panel_start: Instant,
+    telegram: std::sync::OnceLock<Arc<crate::telegram::TelegramService>>,
 }
 
 impl RuntimeMonitor {
@@ -102,10 +103,15 @@ impl RuntimeMonitor {
                 ..Default::default()
             }),
             panel_start: Instant::now(),
+            telegram: std::sync::OnceLock::new(),
         });
 
         Self::spawn_poller(mon.clone());
         mon
+    }
+
+    pub fn set_telegram(&self, tg: Arc<crate::telegram::TelegramService>) {
+        let _ = self.telegram.set(tg);
     }
 
     pub fn snapshot(&self) -> SystemTelemetry {
@@ -374,6 +380,9 @@ impl RuntimeMonitor {
                         mon.proc_mgr.push_panel_log(format!(
                             "Auto-disabled expired/over-quota inbounds: {}", disabled_tags.join(", ")
                         ));
+                        if let Some(tg) = mon.telegram.get() {
+                            tg.notify_inbounds_auto_disabled(disabled_tags.clone());
+                        }
                     }
                     if quota_reload_pending {
                         match mon.proc_mgr.reload_config_locked().await {

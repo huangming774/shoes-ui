@@ -185,6 +185,7 @@ pub struct ClusterManager {
     http_verified: Client,
     http_insecure: Client,
     snapshots: RwLock<HashMap<i64, Arc<RemoteNodeSnapshot>>>,
+    telegram: RwLock<Option<Arc<crate::telegram::TelegramService>>>,
 }
 
 impl ClusterManager {
@@ -210,9 +211,14 @@ impl ClusterManager {
             http_verified,
             http_insecure,
             snapshots: RwLock::new(HashMap::new()),
+            telegram: RwLock::new(None),
         });
         Self::spawn_poller(mgr.clone());
         mgr
+    }
+
+    pub fn set_telegram(&self, tg: Arc<crate::telegram::TelegramService>) {
+        *self.telegram.write() = Some(tg);
     }
 
     fn client_for(&self, allow_insecure: bool) -> &Client {
@@ -357,6 +363,19 @@ impl ClusterManager {
         };
 
         self.snapshots.write().insert(node.id, Arc::clone(&snap));
+        if node.enable {
+            if let Some(tg) = self.telegram.read().clone() {
+                let label = effective_node_prefix(node);
+                tg.record_cluster_sync_outcome(
+                    node.id,
+                    &label,
+                    &node.api_url,
+                    snap.online,
+                    snap.latency_ms,
+                    snap.last_error.as_deref(),
+                );
+            }
+        }
         snap
     }
 

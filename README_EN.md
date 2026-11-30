@@ -82,9 +82,16 @@
 - **Certificate Center (with Free Public IP HTTPS) & Live Selector**:
   - Supports **Let's Encrypt free public IP certificates** (`shortlived` 6-day profile per RFC 8555 / RFC 8738 with automatic background renewal when `< 48h` remain), domain ACME auto-renewal (HTTP-01 / TLS-ALPN-01 with live ToS metadata sync), PEM uploads, self-signed certs, X.509 expiry inspection, in-use delete protection, and **1-click Panel HTTPS apply with zero-downtime hot reload**.
   - Manage `client_group` (`selector` / `url-test` / `round-robin`) with live Clash API node switching & latency probes.
-- **Backup/Restore, Web Operations & Security Hardening**:
+- **Dual-Engine Database Support (Default SQLite · Optional PostgreSQL)**:
+  - Uses embedded **SQLite (WAL)** out of the box with zero setup, while bundling a **pure-Rust PostgreSQL driver** (`tokio-postgres` + `rustls`, zero `libpq` / C deps — keeping all 8 static musl/Windows/macOS release binaries intact) supporting local PostgreSQL 14–18 and managed cloud PostgreSQL (RDS / Neon / Supabase) with `sslmode=disable|prefer|require|verify-ca|verify-full` and real cryptographic TLS handshake signature verification.
+  - Config resolution order: `--db-url` -> `SHOES_PANEL_DB_URL` / `DATABASE_URL` -> `<data_dir>/database.json` (`0600` on Unix) -> default SQLite. Active engine & masked target are shown right in Panel Settings.
+  - **Lossless Bidirectional Migration & Streaming Consistent Backups**: PostgreSQL backups open a dedicated short-lived `REPEATABLE READ READ ONLY` connection with server-side cursor streaming to export standard `.db` snapshots without blocking panel requests; switch and migrate losslessly between SQLite and PostgreSQL at any time via `shoes-panel db use-postgres --url ... --migrate`, `use-sqlite --migrate`, or `s-ui` option `19`.
+  - Tuned for PostgreSQL performance: bounded prepared-statement caching, TCP keepalives + read-only reconnect, batched `UPDATE ... FROM (VALUES ...)` traffic accounting, selective non-empty `port_range` partial index (`idx_inbounds_port_range` + `UNION` zero seq-scan), and monotonic sequence calibration.
+- **2FA (TOTP), Telegram Proactive Alerts & Interactive Bot, Backup/Restore & Web Operations**:
   - Embedded Vue 3 SPA via `rust-embed` with zero external runtime dependencies and **10 built-in languages** (简体中文, 繁體中文, English, Русский, فارسی with native RTL layout, 日本語, 한국어, Tiếng Việt, Türkçe, Español), automatic browser locale detection, and synchronized Ant Design component locales.
-  - **SQLite Online Backup & 1-Click Restore**: Upload `.db` files directly in the web UI to restore online (with SQLite integrity checks and automatic `pre-restore-*.db` safety snapshots), manage local backup snapshots, and configure **scheduled local + Telegram Bot auto-backups**.
+  - **Login 2FA (RFC 6238 TOTP) & Recovery Codes**: Scan QR enrollment with Google Authenticator / 1Password / Authy (`±1` step drift + atomic replay guard), 8 single-use SHA-256 recovery codes with regeneration, plus CLI rescue (`shoes-panel totp disable`, `shoes-panel reset --disable-totp`, and `s-ui` option `18`).
+  - **Telegram Proactive Alerts & Long-Polling Interactive Bot**: NAT-friendly long-polling (`getUpdates`, no webhook port required) supporting `/status`, `/cluster`, `/traffic`, `/inbounds`, `/backup`, `/sub`, and `/help` (with optional custom API Base URL and public `/sub` toggle), plus proactive notifications for **login success/failure, cluster node offline/recovery, quota/expiry auto-disable, host CPU/RAM/disk load thresholds** (with cooldown), and scheduled backups.
+  - **Portable `.db` Backup & 1-Click Restore**: Download or upload `.db` snapshots directly in the web UI across both SQLite and PostgreSQL (with SQLite integrity & foreign-key checks plus automatic `pre-restore-*.db` safety snapshots) and configure scheduled local + Telegram auto-backups.
   - **Web UI Operations**: 1-click panel restart, GitHub release update checks, SHA-256 verified **1-click panel online upgrade**, and **1-click `shoes` core upgrade** (with automatic rollback).
   - **Security**: Argon2id password hashing, login brute-force lockout (8 failed attempts -> 5-minute `429` cooldown), `HttpOnly` + automatic `Secure` cookies on HTTPS, username-only rename, default weak-credential banner, and instant dynamic secret base path (e.g., `/secret`).
 
@@ -98,14 +105,16 @@
 bash <(curl -fsSL https://raw.githubusercontent.com/huangming774/shoes-ui/main/install.sh)
 ```
 
-Automatically installs the official `shoes` binary and `shoes-panel`, generates random admin credentials (or lets you customize port `54321`, base path, and credentials), **provisions Panel HTTPS automatically via a free Let's Encrypt public IP certificate** (falling back to a self-signed HTTPS certificate if port 80 HTTP-01 validation is unavailable), opens local firewall rules (`ufw` / `firewalld` / `iptables`), enables and verifies the `shoes-panel` systemd service, and installs the `s-ui` management CLI.
+Automatically installs the official `shoes` binary and `shoes-panel`, lets you choose **SQLite (default)** or **PostgreSQL** (auto-detecting local PG to install/provision a dedicated database & role, or guiding you through connecting an existing/cloud PG with TLS `sslmode` & retry diagnostics; unattended installs also support `DB_DRIVER=postgres` / `DB_URL=...`), generates random admin credentials (or lets you customize port `54321`, base path, and credentials), **provisions Panel HTTPS automatically via a free Let's Encrypt public IP certificate** (falling back to a self-signed HTTPS certificate if port 80 HTTP-01 validation is unavailable), opens local firewall rules (`ufw` / `firewalld` / `iptables`), enables and verifies the `shoes-panel` systemd service, and installs the `s-ui` management CLI.
 
 For an existing installation, run `sudo bash install.sh --install-cli` from the updated source directory to refresh the menu. In `sudo s-ui`:
 - Option `10`: Panel HTTPS certificate manager (free public IP SSL / self-signed HTTPS / clear HTTPS).
 - Options `11`, `12`, `16`: Update panel, `shoes` core, or `s-ui` script individually (`17` updates all three).
-- Option `13`: Local SQLite backup and 1-click snapshot restore.
+- Option `13`: Local portable `.db` backup and 1-click snapshot restore (works on both SQLite & PostgreSQL).
 - Option `14`: Full uninstall (requires typing `PURGE` before deleting database, certificates, and backups).
 - Option `15`: **TCP Congestion Control & Acceleration Manager** — enable **BBRv1 + FQ**, install/switch **BBR Plus (UJX6N)**, **Mod BBR (Tsunami)**, or **PCC / PCC Vivace**, hot-switch available kernel algorithms & qdiscs (`fq` / `fq_codel` / `cake`), apply proxy buffer sysctl tuning, or restore defaults.
+- Option `18`: **2FA (TOTP) Manager** — inspect status or emergency-disable login 2FA.
+- Option `19`: **Database Engine Manager** — inspect SQLite/PostgreSQL status and switch or migrate losslessly between SQLite and PostgreSQL.
 
 ### Option 2: Prebuilt Multi-Arch Docker Image (`linux/amd64` & `linux/arm64`)
 
@@ -133,6 +142,22 @@ GitHub Actions automatically builds and publishes single-binary archives + `SHA2
 cd web && npm install && npm run build && cd ..
 cargo build --release
 ./target/release/shoes-panel serve --data-dir ./data --port 54321 --shoes-bin /usr/local/bin/shoes
+```
+
+### CLI Operations (`shoes-panel`)
+
+```bash
+# Inspect active DB engine, admin user, 2FA state, port, SSL & paths
+shoes-panel info --data-dir /etc/shoes-panel
+
+# Database engine management & lossless migration (SQLite <-> PostgreSQL)
+shoes-panel db status --data-dir /etc/shoes-panel
+shoes-panel db use-postgres --url "postgres://user:pass@127.0.0.1:5432/shoesui" --migrate --data-dir /etc/shoes-panel
+shoes-panel db use-sqlite --migrate --data-dir /etc/shoes-panel
+
+# Emergency credential / 2FA recovery
+shoes-panel reset --random --disable-totp --data-dir /etc/shoes-panel
+shoes-panel totp [status|disable] --data-dir /etc/shoes-panel
 ```
 
 ---

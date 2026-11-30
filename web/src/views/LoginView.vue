@@ -146,44 +146,83 @@
 
       <div class="login-form">
         <header class="login-heading">
-          <h1>{{ t('app.loginTitle') }}</h1>
+          <h1>{{ totpStep ? t('app.totpTitle') : t('app.loginTitle') }}</h1>
+          <p v-if="totpStep" style="margin: 6px 0 0; font-size: 13px; color: var(--panel-muted)">
+            {{ t('app.totpPrompt') }}
+          </p>
         </header>
 
         <a-form layout="vertical" @submit="onSubmit">
-          <a-form-item :label="t('app.username')" html-for="panel-login-username">
-            <a-input
-              id="panel-login-username"
-              v-model:value="username"
+          <template v-if="!totpStep">
+            <a-form-item :label="t('app.username')" html-for="panel-login-username">
+              <a-input
+                id="panel-login-username"
+                v-model:value="username"
+                size="large"
+                autocomplete="username"
+                @focus="formFocused = true"
+                @blur="formFocused = false"
+              >
+                <template #prefix><UserOutlined aria-hidden="true" /></template>
+              </a-input>
+            </a-form-item>
+            <a-form-item :label="t('app.password')" html-for="panel-login-password">
+              <a-input-password
+                id="panel-login-password"
+                v-model:value="password"
+                size="large"
+                autocomplete="current-password"
+                @focus="formFocused = true"
+                @blur="formFocused = false"
+              >
+                <template #prefix><LockOutlined aria-hidden="true" /></template>
+              </a-input-password>
+            </a-form-item>
+            <a-button
+              type="primary"
               size="large"
-              autocomplete="username"
-              @focus="formFocused = true"
-              @blur="formFocused = false"
+              block
+              :loading="loading"
+              html-type="submit"
+              class="login-submit"
             >
-              <template #prefix><UserOutlined aria-hidden="true" /></template>
-            </a-input>
-          </a-form-item>
-          <a-form-item :label="t('app.password')" html-for="panel-login-password">
-            <a-input-password
-              id="panel-login-password"
-              v-model:value="password"
+              {{ t('app.loginBtn') }}
+            </a-button>
+          </template>
+
+          <template v-else>
+            <a-form-item :label="t('settings.totpCodeLabel')" html-for="panel-login-totp">
+              <a-input
+                id="panel-login-totp"
+                ref="totpInputRef"
+                v-model:value="totpCode"
+                size="large"
+                autocomplete="one-time-code"
+                maxlength="16"
+                :placeholder="t('app.totpPlaceholder')"
+                style="font-family: monospace; letter-spacing: 0.08em"
+                @focus="formFocused = true"
+                @blur="formFocused = false"
+              >
+                <template #prefix><SafetyCertificateOutlined aria-hidden="true" /></template>
+              </a-input>
+            </a-form-item>
+            <a-button
+              type="primary"
               size="large"
-              autocomplete="current-password"
-              @focus="formFocused = true"
-              @blur="formFocused = false"
+              block
+              :loading="loading"
+              html-type="submit"
+              class="login-submit"
             >
-              <template #prefix><LockOutlined aria-hidden="true" /></template>
-            </a-input-password>
-          </a-form-item>
-          <a-button
-            type="primary"
-            size="large"
-            block
-            :loading="loading"
-            html-type="submit"
-            class="login-submit"
-          >
-            {{ t('app.loginBtn') }}
-          </a-button>
+              {{ t('app.totpVerifyBtn') }}
+            </a-button>
+            <div style="margin-top: 12px; text-align: center">
+              <a-button type="link" size="small" @click="resetTotpStep">
+                ← {{ t('app.totpBack') }}
+              </a-button>
+            </div>
+          </template>
         </a-form>
       </div>
     </main>
@@ -191,9 +230,16 @@
 </template>
 
 <script setup>
-import { computed, ref } from 'vue';
+import { computed, nextTick, ref } from 'vue';
 import { message } from 'ant-design-vue';
-import { BulbFilled, BulbOutlined, LockOutlined, ThunderboltFilled, UserOutlined } from '@ant-design/icons-vue';
+import {
+  BulbFilled,
+  BulbOutlined,
+  LockOutlined,
+  SafetyCertificateOutlined,
+  ThunderboltFilled,
+  UserOutlined,
+} from '@ant-design/icons-vue';
 import { useI18n } from 'vue-i18n';
 import { api } from '../api';
 import { setLocale, SUPPORTED_LOCALES } from '../i18n';
@@ -218,6 +264,9 @@ const MARQUEE_PROTOCOLS = [
 
 const username = ref('');
 const password = ref('');
+const totpStep = ref(false);
+const totpCode = ref('');
+const totpInputRef = ref(null);
 const loading = ref(false);
 const formFocused = ref(false);
 
@@ -256,15 +305,36 @@ function onArtPointerLeave() {
   pointerInside.value = false;
 }
 
+function resetTotpStep() {
+  totpStep.value = false;
+  totpCode.value = '';
+}
+
 async function onSubmit() {
   if (loading.value || !username.value || !password.value) return;
+  if (totpStep.value && !totpCode.value.trim()) return;
   loading.value = true;
   try {
-    const res = await api.login(username.value, password.value);
+    const res = await api.login(
+      username.value,
+      password.value,
+      totpStep.value ? totpCode.value.trim() : ''
+    );
+    if (res?.totp_required) {
+      totpStep.value = true;
+      totpCode.value = '';
+      await nextTick();
+      totpInputRef.value?.focus?.();
+      return;
+    }
     if (res?.token) {
       localStorage.setItem('shoes_panel_token', res.token);
     }
-    message.success(t('app.loginSuccess'));
+    if (res?.recovery_code_used) {
+      message.warning(t('app.totpRecoveryUsedWarn', { n: res.recovery_codes_remaining ?? 0 }), 5);
+    } else {
+      message.success(t('app.loginSuccess'));
+    }
     emit('loggedIn', res);
   } catch (e) {
     message.error(e.message);

@@ -87,9 +87,16 @@
   - 支持 **Let's Encrypt 免费公网 IP 证书**（`shortlived` 6 天短期证书，遵循 RFC 8555 / RFC 8738，后台每 30 分钟巡检、剩余不足 48 小时自动续期并热重载）与 **域名 ACME 自动申请/续期**（HTTP-01 / TLS-ALPN-01，自动同步最新 ToS），以及上传 PEM 证书、一键生成自签证书、引用服务器路径。
   - 支持 X.509 证书有效期检测、使用中删除保护，以及**一键应用到面板 HTTPS（在线热重载免重启）**。
   - 可视化配置 `client_group`（`selector` 手动切换、`url-test` 自动测速、`round-robin` 轮询），支持在面板内直接调用 Clash API **实时切换出站节点与延迟测速**。
-- **备份还原、在线运维与安全加固**
+- **双引擎数据库支持（默认 SQLite · 可选 PostgreSQL）**
+  - 默认零配置使用内嵌 **SQLite (WAL)**；同时内置**纯 Rust PostgreSQL 驱动**（`tokio-postgres` + `rustls`，零 `libpq` / C 依赖，完整兼容全部 8 平台 `musl` 静态发布包），原生支持本地 PostgreSQL 14–18 与云托管 PostgreSQL（RDS / Neon / Supabase，兼容 `sslmode=disable|prefer|require|verify-ca|verify-full` 及真实 TLS 签名校验）。
+  - 支持连接优先级：`--db-url` → `SHOES_PANEL_DB_URL` / `DATABASE_URL` → `<data_dir>/database.json`（Unix `0600` 权限）→ 默认 SQLite；面板设置页实时展示当前数据库引擎与脱敏目标。
+  - **双向无损迁移与流式一致性备份**：PostgreSQL 备份通过独立短连接开启 `REPEATABLE READ READ ONLY` + 服务端游标流式导出标准 `.db`（不阻塞主连接且保持多表同一时间点快照），结合 `shoes-panel db use-postgres --url ... --migrate` / `use-sqlite --migrate` 或 `s-ui` 菜单 `19` 可随时在 SQLite ↔ PostgreSQL 间无损切换。
+  - 针对 PostgreSQL 深度优化：有界 Prepared Statement 缓存、TCP Keepalive 与只读断线自动重连、单批 `UPDATE ... FROM (VALUES ...)` 流量汇总、选择性非空 `port_range` 部分索引（`idx_inbounds_port_range` + `UNION` 零全表扫描）与并发安全单调序列校准。
+- **备份还原、Telegram 告警/交互式 Bot、2FA 双因素认证与在线运维**
   - 前端静态资源通过 `rust-embed` 编译进单个 `shoes-panel` 二进制文件，无外部运行时依赖；内置 **10 国语言完整本地化**（简体中文、繁體中文、English、Русский、فارسی 含原生 RTL 布局、日本語、한국어、Tiếng Việt、Türkçe、Español），自动识别浏览器语言并同步切换 Ant Design 组件语言。
-  - **数据库备份与一键恢复**：支持网页端手动下载 / 上传 `.db` 一键在线恢复（SQLite Online Backup API + 完整性校验 + 恢复前自动保存 `pre-restore-*.db` 快照）、本地备份历史管理、**定时本地自动备份**与 **Telegram Bot 定时推送备份**。
+  - **登录 2FA (RFC 6238 TOTP) 双因素认证**：支持 Google Authenticator / 1Password / Authy 等任意标准验证器扫码绑定（±1 步长容错 + 原子防重放保护）与 **8 组一次性恢复码**（SHA-256 哈希存储，支持重新生成）；提供终端应急解锁 `shoes-panel totp disable` / `shoes-panel reset --disable-totp` 及 `s-ui` 菜单 `18`。
+  - **Telegram 主动告警与长轮询交互式 Bot**：支持无需公网 Webhook 的长轮询（`getUpdates`）交互命令（`/status`、`/cluster`、`/traffic`、`/inbounds`、`/backup`、`/sub`、`/help`，支持自定义反代 API Base URL 与可选公开查订阅开关），并支持**登录成功/失败告警、多节点集群离线/恢复告警、入站到期/超额自动停用告警、主机 CPU/内存/磁盘高负载告警**（内置防抖冷却）与定时备份推送。
+  - **数据库备份与一键恢复**：支持网页端手动下载 / 上传 `.db` 一键在线恢复（SQLite / PostgreSQL 双引擎通用，含完整性校验、外键检查与恢复前自动保存 `pre-restore-*.db` 安全快照）、本地备份历史管理与定时自动备份。
   - **网页端在线运维**：支持网页端一键重启面板、检测 GitHub 新版本、一键在线升级面板（SHA-256 校验）与一键升级 `shoes` 内核（失败自动回滚）。
   - **安全防护**：Argon2id 密码哈希、登录防爆破锁定（连续失败 8 次锁定 5 分钟并返回 `429`）、HttpOnly + HTTPS 自动 `Secure` 会话 Cookie、支持仅修改用户名与默认弱口令提醒，以及与 3x-ui 一致的**动态安全根路径**（修改后无需重启立即生效，未匹配路径返回 404）。
 
@@ -119,7 +126,7 @@
 ```mermaid
 flowchart LR
   U["浏览器 (Vue 3 + Ant Design Vue)"] -->|"REST API"| P["shoes-panel 单二进制 (Rust + Axum)"]
-  P <--> DB[("SQLite (WAL)")]
+  P <--> DB[("SQLite (WAL) / PostgreSQL")]
   P -->|"1. 生成候选 YAML\n2. shoes check 预检\n3. 原子替换 + SIGHUP"| CFG["shoes.config.yaml"]
   CFG -->|"无感热重载"| S["cfal/shoes 子进程"]
   P <-->|"Clash Controller API\n(流量增量 / 连接 / 测速)"| S
@@ -149,15 +156,18 @@ sudo bash install.sh
 脚本会自动完成以下工作：
 1. 从官方 `cfal/shoes` Releases 下载对应架构的 `shoes` 核心二进制到 `/usr/local/bin/shoes`；
 2. 下载（或本地编译）`shoes-panel` 到 `/usr/local/bin/shoes-panel`；
-3. 自动生成随机管理员用户名与强密码（也可交互自定义端口 `54321` 与安全根路径），并**默认自动申请公网 IP 免费 SSL 证书开启面板 HTTPS**（无法使用 80 端口完成 Let's Encrypt HTTP-01 验证时自动降级为自签 HTTPS 证书），自动放行本机防火墙（`ufw` / `firewalld` / `iptables`），配置 `systemd` 开机自启并进行本机连通性自检；
-4. 安装 `s-ui` 命令行快捷管理菜单（随时在终端输入 `sudo s-ui` 即可管理服务、证书、备份与加速）。
+3. **交互式选择数据库引擎**：默认回车使用零依赖 **SQLite**；选择 **PostgreSQL** 时自动探测本机是否已运行 PG，支持**一键自动安装/启动本机 PostgreSQL 并创建独立数据库与账号**（不覆盖已有库），或**分项引导连接已有/远程/云托管 PostgreSQL**（含 `sslmode` TLS 模式引导、特殊字符自动编码与连接失败排障重试），也支持非交互环境变量 `DB_DRIVER=postgres` 或 `DB_URL="postgres://..."`；
+4. 自动生成随机管理员用户名与强密码（也可交互自定义端口 `54321` 与安全根路径），并**默认自动申请公网 IP 免费 SSL 证书开启面板 HTTPS**（无法使用 80 端口完成 Let's Encrypt HTTP-01 验证时自动降级为自签 HTTPS 证书），自动放行本机防火墙（`ufw` / `firewalld` / `iptables`），配置 `systemd` 开机自启并进行本机连通性自检；
+5. 安装 `s-ui` 命令行快捷管理菜单（随时在终端输入 `sudo s-ui` 即可管理服务、证书、备份、2FA、数据库引擎与加速）。
 
 已有安装可在新版源码目录执行 `sudo bash install.sh --install-cli` 单独刷新 `s-ui` 菜单。运行 `sudo s-ui` 后常用运维项：
 - `10`：面板 HTTPS 证书管理（申请免费公网 IP SSL / 自签 HTTPS / 清除 HTTPS）
 - `11` / `12` / `16`：分别在线更新面板、Shoes 内核、`s-ui` 管理脚本；`17` 一键同时更新三项
-- `13`：数据库立即备份到本地 / 从本地快照一键还原
+- `13`：数据库立即备份到本地 / 从本地 `.db` 快照一键还原（SQLite / PostgreSQL 双引擎通用）
 - `14`：彻底卸载面板（删除数据库、证书和备份前需要输入 `PURGE` 二次确认）
 - `15`：**TCP 拥塞控制与加速管理**：支持一键开启原版 **BBRv1 + FQ**、安装切换 **BBR Plus (UJX6N)**、**魔改版 BBR (BBR Mod / Tsunami)**、**PCC / PCC Vivace**，在线热切换内核已加载算法与队列调度器（`fq` / `fq_codel` / `cake`）、代理缓冲区调优与恢复默认配置。
+- `18`：**二步验证管理**：查看 2FA (TOTP) 状态 / 紧急关闭登录二步验证。
+- `19`：**数据库引擎管理**：查看当前 SQLite / PostgreSQL 状态与连通性，或一键无损切换与迁移 **SQLite ↔ PostgreSQL**。
 
 ### 方式二：Docker / Docker Compose 部署（支持 `amd64` / `arm64` 预编译镜像）
 
@@ -222,12 +232,24 @@ cargo build --release
 忘记密码或改错配置导致无法访问 Web 界面时，可在服务器终端直接通过 CLI 修复：
 
 ```bash
-# 查看当前管理员账号、监听端口、HTTPS 状态、安全根路径与核心路径
+# 查看当前数据库引擎、管理员账号、2FA 状态、监听端口、HTTPS 状态、安全根路径与核心路径
 shoes-panel info --data-dir /etc/shoes-panel
 
-# 重置管理员用户名与密码（或使用 --random 自动生成随机账号密码）
+# 数据库引擎管理：查看状态 / 切换并无损迁移至 PostgreSQL 或切回 SQLite
+shoes-panel db status --data-dir /etc/shoes-panel
+shoes-panel db use-postgres --url "postgres://user:pass@127.0.0.1:5432/shoesui" --migrate --data-dir /etc/shoes-panel
+shoes-panel db use-sqlite --migrate --data-dir /etc/shoes-panel
+
+# 也可通过 --db-url 或环境变量 SHOES_PANEL_DB_URL / DATABASE_URL 临时指定 PostgreSQL 连接串
+shoes-panel serve --db-url "postgres://user:pass@127.0.0.1:5432/shoesui" --data-dir /etc/shoes-panel
+
+# 重置管理员用户名与密码（可选 --disable-totp 一并关闭 2FA；或使用 --random 自动生成随机账号密码）
 shoes-panel reset --username admin --password YourNewStrongPassword --data-dir /etc/shoes-panel
-shoes-panel reset --random --data-dir /etc/shoes-panel
+shoes-panel reset --random --disable-totp --data-dir /etc/shoes-panel
+
+# 查看或紧急关闭登录 2FA (TOTP) 双因素认证
+shoes-panel totp status --data-dir /etc/shoes-panel
+shoes-panel totp disable --data-dir /etc/shoes-panel
 
 # 修改面板监听端口、访问根路径或 shoes 二进制路径
 shoes-panel setting --port 54321 --base-path /secret --shoes-bin /usr/local/bin/shoes --data-dir /etc/shoes-panel
@@ -237,7 +259,7 @@ shoes-panel cert ip --panel-https --data-dir /etc/shoes-panel
 shoes-panel cert self-signed --panel-https --data-dir /etc/shoes-panel
 shoes-panel cert clear --data-dir /etc/shoes-panel
 
-# 在线备份与恢复 SQLite 数据库
+# 在线备份与恢复数据库（SQLite 与 PostgreSQL 统一使用标准可移植 .db 快照）
 shoes-panel backup --data-dir /etc/shoes-panel
 shoes-panel restore /etc/shoes-panel/backups/shoes-panel-xxx.db --data-dir /etc/shoes-panel
 ```
@@ -249,19 +271,24 @@ shoes-panel restore /etc/shoes-panel/backups/shoes-panel-xxx.db --data-dir /etc/
 ```text
 shoes-ui/
 ├── src/
-│   ├── main.rs          # CLI 入口、HTTP/HTTPS 热重载服务、定时备份/续期与动态根路径分发
-│   ├── db.rs            # SQLite 双层模型 (inbounds -> clients)、批量运维、WireGuard 自动配址与 24h 历史趋势
+│   ├── main.rs          # CLI 入口（serve/db/totp/reset/setting/cert/backup/restore/info）、HTTP/HTTPS 热重载与动态根路径分发
+│   ├── sql_backend.rs   # SQLite + 纯 Rust PostgreSQL (tokio-postgres + rustls) 双引擎抽象、缓存、流式快照与 TLS 校验
+│   ├── db.rs            # 双引擎双层模型 (inbounds -> clients)、批量运维、WireGuard 自动配址、24h 趋势与跨引擎迁移
+│   ├── totp.rs          # RFC 6238 TOTP 双因素认证、Base32 编解码、防重放校验与一次性恢复码
+│   ├── telegram.rs      # Telegram 主动告警引擎（登录/集群/配额/资源负载）与长轮询交互式 Bot
+│   ├── cluster.rs       # 轻量多节点集群轮询、Arc 零深拷贝快照共享、健康监控与只读聚合订阅
+│   ├── egress_probe.rs  # VPS 出口质量与 6 项流媒体/AI 解锁并发检测及分流规则推荐
 │   ├── models.rs        # 14 种协议、SNI 复用、PQ-KX/mTLS/Sudoku、多跳出站、全局限流/NTP、DNS 组与订阅模板数据结构
 │   ├── yaml_gen.rs      # shoes 全量配置编译器（含单端口多 SNI 复用 / WG 服务端 / 多跳链 / PQ-KX / mTLS / Sudoku）+ shoes check 预校验
-│   ├── sub_gen.rs       # 分享链接、WireGuard .conf、v2ray / Clash / sing-box（4 套预设 + 自定义规则模板）与 Shoes 订阅生成
+│   ├── sub_gen.rs       # 分享链接、WireGuard .conf、v2ray / Clash / sing-box（4 套预设 + 地区测速组 + 自定义模板）与 Shoes 订阅生成
 │   ├── reality_probe.rs # REALITY 伪装站真实 TLS 1.3 + X25519 + ALPN h2 探测与 ML-DSA-65 容量评估引擎
 │   ├── acme_util.rs     # Let's Encrypt 公网 IP 短期证书 (RFC 8738) 与域名 ACME 元数据/校验
-│   ├── ops_util.rs      # 在线备份/恢复、Telegram 推送、WARP/WG 导入、分享链接/3x-ui 迁移解析、规则集同步与在线升级
+│   ├── ops_util.rs      # 在线备份/恢复、Telegram 备份推送、WARP/WG 导入、分享链接/3x-ui 迁移解析、规则集同步与在线升级
 │   ├── process.rs       # shoes 子进程生命周期守护、核心事件记录与环形日志缓冲
-│   ├── monitor.rs       # 1 秒级连接流量增量、Linux /proc 网络健康、24h 分钟聚合与配额自动停用
+│   ├── monitor.rs       # 1 秒级连接流量增量、Linux /proc 网络健康、24h 分钟聚合、负载告警与配额自动停用
 │   ├── crypto_util.rs   # Argon2 哈希、Reality X25519、WireGuard 密钥、SS2022、mTLS 客户端证书与自签证书生成
 │   ├── auth.rs          # 会话鉴权与登录防爆破锁定
-│   └── api.rs           # REST API 路由（含 REALITY 探测 / 批量操作 / 3x-ui 迁移 / 订阅模板 / 密钥生成）与 rust-embed 前端服务
+│   └── api.rs           # REST API 路由（含 2FA / Telegram / 集群 / 出口检测 / REALITY 探测 / 批量操作 / 3x-ui 迁移）与 rust-embed 前端服务
 ├── web/                 # Vue 3 + Vite + Ant Design Vue + vue-i18n 10 国语言前端 (含 فارسی RTL)
 ├── deploy/              # systemd 服务单元模板
 ├── install.sh           # Linux VPS 一键安装与 s-ui 运维菜单脚本

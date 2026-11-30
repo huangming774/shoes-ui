@@ -37,7 +37,8 @@ export async function apiFetch(path, options = {}) {
 }
 
 export const api = {
-  login: (username, password) => apiFetch('/auth/login', { method: 'POST', body: { username, password } }),
+  login: (username, password, totp_code = '') =>
+    apiFetch('/auth/login', { method: 'POST', body: { username, password, totp_code } }),
   logout: () => apiFetch('/auth/logout', { method: 'POST' }),
   me: () => apiFetch('/auth/me'),
 
@@ -155,6 +156,14 @@ export const api = {
   saveSettings: (payload) => apiFetch('/settings', { method: 'PUT', body: payload }),
   setPublicHost: (public_host) => apiFetch('/settings/public-host', { method: 'POST', body: { public_host } }),
   changePassword: (payload) => apiFetch('/settings/password', { method: 'POST', body: payload }),
+  totpStatus: () => apiFetch('/settings/totp/status'),
+  totpSetup: () => apiFetch('/settings/totp/setup', { method: 'POST' }),
+  totpEnable: (payload) => apiFetch('/settings/totp/enable', { method: 'POST', body: payload }),
+  totpDisable: (payload) => apiFetch('/settings/totp/disable', { method: 'POST', body: payload }),
+  totpRegenerateRecovery: (payload) =>
+    apiFetch('/settings/totp/regenerate-recovery', { method: 'POST', body: payload }),
+  tgNotifyTest: (payload = {}) =>
+    apiFetch('/settings/tg-notify-test', { method: 'POST', body: payload }),
   backupDbUrl: () => `${getApiBase()}/settings/backup-db`,
   restoreDb: (file) => {
     const fd = new FormData();

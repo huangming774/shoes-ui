@@ -300,8 +300,14 @@ pub fn spawn_auto_backup_loop(state: Arc<AppState>) {
                                         state.get_detected_public_ip()
                                     };
                                     let caption = build_backup_caption(&state.db, &host);
+                                    let base_opt = if settings.tg_bot.api_base_url.trim().is_empty()
+                                    {
+                                        None
+                                    } else {
+                                        Some(settings.tg_bot.api_base_url.as_str())
+                                    };
                                     match send_backup_to_telegram(
-                                        None,
+                                        base_opt,
                                         &settings.tg_bot_token,
                                         &settings.tg_chat_id,
                                         &entry.filename,

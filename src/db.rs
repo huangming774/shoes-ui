@@ -1,7 +1,6 @@
 use anyhow::{anyhow, Context, Result};
 use chrono::{Datelike, NaiveDate, Utc};
-use parking_lot::Mutex;
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -10,16 +9,227 @@ use crate::models::{
     CertificateRecord, ClientRecord, ClusterLocalConfig, ClusterNodeRecord, CoreGlobalSettings,
     DnsGroupRecord, Inbound, InboundTotals, OutboundGroupRecord, PanelSettings, RoutingRuleRecord,
     RuleSourceGroupRecord, RuleSourceItem, StreamSettings, SubscriptionRecord,
-    SubscriptionTemplateConfig,
+    SubscriptionTemplateConfig, TelegramBotConfig,
+};
+use crate::sql_backend::{DbConfig, DbKind, SqlBackend, SqlRow, SqlTx, SqlVal};
+use crate::sql_params;
+use crate::totp::{
+    build_otpauth_uri, consume_recovery_code, generate_recovery_codes, generate_totp_secret,
+    validate_totp_secret_nonempty, verify_totp_code_with_window, TotpVerifyOutcome,
 };
 
 pub struct Database {
-    conn: Mutex<Connection>,
+    pub(crate) backend: SqlBackend,
     pub data_dir: PathBuf,
 }
 
-const HAS_PORT_RANGE: &str = "CASE WHEN json_valid(protocol_settings)
+const BATCH_ID_CHUNK: usize = 200;
+
+const HAS_PORT_RANGE_SQLITE: &str = "CASE WHEN json_valid(protocol_settings)
     THEN coalesce(json_extract(protocol_settings, '$.port_range'), '') <> '' ELSE 0 END";
+
+const HAS_PORT_RANGE_PG: &str =
+    "COALESCE(NULLIF(protocol_settings, '')::jsonb ->> 'port_range', '') <> ''";
+
+fn build_settings_batch_sql(pair_count: usize, update_on_conflict: bool) -> String {
+    let mut values = Vec::with_capacity(pair_count);
+    for i in 0..pair_count {
+        values.push(format!("(?{}, ?{})", i * 2 + 1, i * 2 + 2));
+    }
+    let conflict = if update_on_conflict {
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+    } else {
+        "ON CONFLICT(key) DO NOTHING"
+    };
+    format!(
+        "INSERT INTO settings (key, value) VALUES {} {}",
+        values.join(", "),
+        conflict
+    )
+}
+
+fn build_in_placeholders(start_idx: usize, count: usize) -> String {
+    (start_idx..start_idx + count)
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+const SERIAL_TABLES: &[&str] = &[
+    "users",
+    "inbounds",
+    "clients",
+    "certificates",
+    "outbound_groups",
+    "routing_rules",
+    "dns_groups",
+    "rule_source_groups",
+    "subscriptions",
+    "cluster_nodes",
+];
+
+/// Canonical table & column list in foreign-key parent-before-child order,
+/// used for cross-engine `.db` backup, restore, and SQLite <-> PostgreSQL migration.
+const ALL_TABLES_COLUMNS: &[(&str, &[&str])] = &[
+    ("users", &["id", "username", "password_hash", "updated_at"]),
+    ("core_minutes", &["time", "metrics"]),
+    ("core_events", &["time", "kind"]),
+    ("daily_traffic", &["day", "up_bytes", "down_bytes"]),
+    ("settings", &["key", "value"]),
+    (
+        "inbounds",
+        &[
+            "id",
+            "tag",
+            "remark",
+            "enable",
+            "listen",
+            "port",
+            "protocol",
+            "protocol_settings",
+            "stream_settings",
+            "up_bytes",
+            "down_bytes",
+            "total_quota_bytes",
+            "expiry_time",
+            "auto_reset_day",
+            "last_reset_month",
+            "created_at",
+            "updated_at",
+        ],
+    ),
+    (
+        "clients",
+        &[
+            "id",
+            "inbound_id",
+            "name",
+            "enable",
+            "uuid",
+            "password",
+            "username",
+            "flow",
+            "sub_id",
+            "up_bytes",
+            "down_bytes",
+            "total_quota_bytes",
+            "expiry_time",
+            "comment",
+            "created_at",
+            "wg_private_key",
+            "wg_public_key",
+            "wg_preshared_key",
+            "wg_allowed_ips",
+            "wg_keepalive",
+        ],
+    ),
+    (
+        "certificates",
+        &[
+            "id",
+            "name",
+            "cert_type",
+            "cert_file",
+            "key_file",
+            "domains_json",
+            "email",
+            "directory_url",
+            "terms_of_service",
+            "challenge_type",
+            "http01_listen",
+            "remark",
+            "created_at",
+        ],
+    ),
+    (
+        "outbound_groups",
+        &[
+            "id",
+            "name",
+            "enable",
+            "group_type",
+            "default_member",
+            "test_url",
+            "interval_secs",
+            "timeout_ms",
+            "tolerance_ms",
+            "members_json",
+            "raw_chains_yaml",
+            "remark",
+        ],
+    ),
+    (
+        "routing_rules",
+        &[
+            "id",
+            "priority",
+            "enable",
+            "remark",
+            "match_type",
+            "match_value",
+            "action",
+            "outbound",
+            "no_resolve",
+            "override_address",
+        ],
+    ),
+    (
+        "dns_groups",
+        &[
+            "id",
+            "name",
+            "enable",
+            "servers_json",
+            "hosts_json",
+            "remark",
+            "created_at",
+        ],
+    ),
+    (
+        "rule_source_groups",
+        &[
+            "id",
+            "name",
+            "enable",
+            "items_json",
+            "remark",
+            "created_at",
+        ],
+    ),
+    (
+        "subscriptions",
+        &[
+            "id",
+            "sub_id",
+            "token",
+            "name",
+            "enable",
+            "template",
+            "include_cluster",
+            "created_at",
+        ],
+    ),
+    (
+        "cluster_nodes",
+        &[
+            "id",
+            "name",
+            "region",
+            "region_flag",
+            "api_url",
+            "api_token",
+            "share_host_override",
+            "allow_insecure",
+            "enable",
+            "include_in_sub",
+            "node_prefix",
+            "remark",
+            "sort_order",
+            "created_at",
+            "updated_at",
+        ],
+    ),
+];
 
 #[derive(Clone, Copy)]
 pub enum ConfigTable {
@@ -32,7 +242,7 @@ pub enum ConfigTable {
 
 struct DeletedRows {
     table: &'static str,
-    rows: Vec<Vec<rusqlite::types::Value>>,
+    rows: Vec<Vec<SqlVal>>,
 }
 
 pub struct ConfigDeletion {
@@ -41,291 +251,542 @@ pub struct ConfigDeletion {
 }
 
 impl Database {
-    pub fn open(db_path: &Path, data_dir: &Path) -> Result<Self> {
-        if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+    fn ensure_data_dirs(data_dir: &Path) -> Result<()> {
         std::fs::create_dir_all(data_dir)?;
         std::fs::create_dir_all(data_dir.join("certs"))?;
         std::fs::create_dir_all(data_dir.join("acme"))?;
+        Ok(())
+    }
 
-        let conn = Connection::open(db_path)
-            .with_context(|| format!("failed to open sqlite db at {}", db_path.display()))?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA foreign_keys = ON;
-             PRAGMA busy_timeout = 5000;",
-        )?;
-
+    pub fn open(db_path: &Path, data_dir: &Path) -> Result<Self> {
+        Self::ensure_data_dirs(data_dir)?;
+        let backend = SqlBackend::open_sqlite(db_path)?;
         let db = Self {
-            conn: Mutex::new(conn),
+            backend,
             data_dir: data_dir.to_path_buf(),
         };
         db.init_schema()?;
         Ok(db)
     }
 
+    pub fn open_postgres(url: &str, data_dir: &Path) -> Result<Self> {
+        Self::ensure_data_dirs(data_dir)?;
+        let backend = SqlBackend::open_postgres(url)?;
+        let db = Self {
+            backend,
+            data_dir: data_dir.to_path_buf(),
+        };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    pub fn open_with_config(data_dir: &Path, cfg: &DbConfig) -> Result<Self> {
+        if cfg.is_postgres() {
+            Self::open_postgres(&cfg.url, data_dir)
+        } else {
+            Self::open(&data_dir.join("panel.db"), data_dir)
+        }
+    }
+
+    pub fn kind(&self) -> DbKind {
+        self.backend.kind()
+    }
+
+    pub fn display_target(&self) -> String {
+        self.backend.display_target()
+    }
+
+    /// Monotonically advances a PostgreSQL BIGSERIAL sequence after an incremental explicit-ID
+    /// restore (`restore_inbound`, `restore_certificate`, `undo_config_deletion`).
+    /// Using `GREATEST(MAX(id), nextval(seq))` guarantees the sequence is NEVER wound backward
+    /// behind an uncommitted concurrent transaction's allocated ID.
+    fn sync_pg_sequence_monotonic(tx: &mut SqlTx<'_>, table: &str) -> Result<()> {
+        if tx.kind() != DbKind::Postgres || !SERIAL_TABLES.contains(&table) {
+            return Ok(());
+        }
+        let sql = format!(
+            "SELECT setval(
+                 pg_get_serial_sequence('{table}', 'id'),
+                 GREATEST(
+                     COALESCE((SELECT MAX(id) FROM {table}), 1),
+                     nextval(pg_get_serial_sequence('{table}', 'id'))
+                 ),
+                 true
+             )"
+        );
+        let _ = tx.query_one(&sql, sql_params![])?;
+        Ok(())
+    }
+
+    /// Resets a PostgreSQL BIGSERIAL sequence to exact table state after a full database restore.
+    fn reset_pg_sequence_full(tx: &mut SqlTx<'_>, table: &str) -> Result<()> {
+        if tx.kind() != DbKind::Postgres || !SERIAL_TABLES.contains(&table) {
+            return Ok(());
+        }
+        let sql = format!(
+            "SELECT setval(
+                 pg_get_serial_sequence('{table}', 'id'),
+                 COALESCE((SELECT MAX(id) FROM {table}), 1),
+                 (SELECT COUNT(*) > 0 FROM {table})
+             )"
+        );
+        let _ = tx.query_one(&sql, sql_params![])?;
+        Ok(())
+    }
+
     fn init_schema(&self) -> Result<()> {
-        let mut guard = self.conn.lock();
-        let conn = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT UNIQUE NOT NULL,
-                password_hash TEXT NOT NULL,
-                updated_at INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS core_minutes (time INTEGER PRIMARY KEY, metrics TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS core_events (time INTEGER NOT NULL, kind TEXT NOT NULL);
-            CREATE INDEX IF NOT EXISTS core_events_time ON core_events(time);
-            CREATE TABLE IF NOT EXISTS daily_traffic (
-                day TEXT PRIMARY KEY,
-                up_bytes INTEGER NOT NULL,
-                down_bytes INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS settings (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS inbounds (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                tag TEXT UNIQUE NOT NULL,
-                remark TEXT NOT NULL,
-                enable INTEGER NOT NULL DEFAULT 1,
-                listen TEXT NOT NULL DEFAULT '0.0.0.0',
-                port INTEGER NOT NULL,
-                protocol TEXT NOT NULL,
-                protocol_settings TEXT NOT NULL,
-                stream_settings TEXT NOT NULL,
-                up_bytes INTEGER NOT NULL DEFAULT 0,
-                down_bytes INTEGER NOT NULL DEFAULT 0,
-                total_quota_bytes INTEGER NOT NULL DEFAULT 0,
-                expiry_time INTEGER NOT NULL DEFAULT 0,
-                auto_reset_day INTEGER NOT NULL DEFAULT 0,
-                last_reset_month TEXT NOT NULL DEFAULT '',
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_inbounds_port ON inbounds(port);
-            CREATE INDEX IF NOT EXISTS idx_inbounds_reset ON inbounds(auto_reset_day)
-                WHERE auto_reset_day > 0;
-            CREATE INDEX IF NOT EXISTS idx_inbounds_expiry ON inbounds(expiry_time)
-                WHERE enable = 1 AND expiry_time > 0;
-            CREATE INDEX IF NOT EXISTS idx_inbounds_quota ON inbounds(id)
-                WHERE enable = 1 AND total_quota_bytes > 0;
-
-            CREATE TABLE IF NOT EXISTS clients (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                inbound_id INTEGER NOT NULL REFERENCES inbounds(id) ON DELETE CASCADE,
-                name TEXT NOT NULL,
-                enable INTEGER NOT NULL DEFAULT 1,
-                uuid TEXT NOT NULL DEFAULT '',
-                password TEXT NOT NULL DEFAULT '',
-                username TEXT NOT NULL DEFAULT '',
-                flow TEXT NOT NULL DEFAULT '',
-                sub_id TEXT NOT NULL DEFAULT 'default',
-                up_bytes INTEGER NOT NULL DEFAULT 0,
-                down_bytes INTEGER NOT NULL DEFAULT 0,
-                total_quota_bytes INTEGER NOT NULL DEFAULT 0,
-                expiry_time INTEGER NOT NULL DEFAULT 0,
-                comment TEXT NOT NULL DEFAULT '',
-                created_at INTEGER NOT NULL,
-                wg_private_key TEXT NOT NULL DEFAULT '',
-                wg_public_key TEXT NOT NULL DEFAULT '',
-                wg_preshared_key TEXT NOT NULL DEFAULT '',
-                wg_allowed_ips TEXT NOT NULL DEFAULT '',
-                wg_keepalive INTEGER NOT NULL DEFAULT 25
-            );
-            CREATE INDEX IF NOT EXISTS idx_clients_inbound ON clients(inbound_id);
-            CREATE INDEX IF NOT EXISTS idx_clients_sub ON clients(sub_id);
-
-            CREATE TABLE IF NOT EXISTS certificates (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT UNIQUE NOT NULL,
-                cert_type TEXT NOT NULL,
-                cert_file TEXT NOT NULL DEFAULT '',
-                key_file TEXT NOT NULL DEFAULT '',
-                domains_json TEXT NOT NULL DEFAULT '[]',
-                email TEXT NOT NULL DEFAULT '',
-                directory_url TEXT NOT NULL DEFAULT '',
-                terms_of_service TEXT NOT NULL DEFAULT '',
-                challenge_type TEXT NOT NULL DEFAULT 'http01',
-                http01_listen TEXT NOT NULL DEFAULT '0.0.0.0:80',
-                remark TEXT NOT NULL DEFAULT '',
-                created_at INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS outbound_groups (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT UNIQUE NOT NULL,
-                enable INTEGER NOT NULL DEFAULT 1,
-                group_type TEXT NOT NULL DEFAULT 'selector',
-                default_member TEXT NOT NULL DEFAULT '',
-                test_url TEXT NOT NULL DEFAULT 'https://www.gstatic.com/generate_204',
-                interval_secs INTEGER NOT NULL DEFAULT 300,
-                timeout_ms INTEGER NOT NULL DEFAULT 5000,
-                tolerance_ms INTEGER NOT NULL DEFAULT 50,
-                members_json TEXT NOT NULL DEFAULT '[]',
-                raw_chains_yaml TEXT NOT NULL DEFAULT '',
-                remark TEXT NOT NULL DEFAULT ''
-            );
-
-            CREATE TABLE IF NOT EXISTS routing_rules (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                priority INTEGER NOT NULL DEFAULT 100,
-                enable INTEGER NOT NULL DEFAULT 1,
-                remark TEXT NOT NULL DEFAULT '',
-                match_type TEXT NOT NULL,
-                match_value TEXT NOT NULL DEFAULT '',
-                action TEXT NOT NULL DEFAULT 'allow',
-                outbound TEXT NOT NULL DEFAULT 'direct',
-                no_resolve INTEGER NOT NULL DEFAULT 0,
-                override_address TEXT NOT NULL DEFAULT ''
-            );
-
-            CREATE TABLE IF NOT EXISTS dns_groups (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT UNIQUE NOT NULL,
-                enable INTEGER NOT NULL DEFAULT 1,
-                servers_json TEXT NOT NULL DEFAULT '[]',
-                hosts_json TEXT NOT NULL DEFAULT '{}',
-                remark TEXT NOT NULL DEFAULT '',
-                created_at INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS rule_source_groups (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT UNIQUE NOT NULL,
-                enable INTEGER NOT NULL DEFAULT 1,
-                items_json TEXT NOT NULL DEFAULT '[]',
-                remark TEXT NOT NULL DEFAULT '',
-                created_at INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS subscriptions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                sub_id TEXT UNIQUE NOT NULL,
-                token TEXT UNIQUE NOT NULL,
-                name TEXT NOT NULL,
-                enable INTEGER NOT NULL DEFAULT 1,
-                template TEXT NOT NULL DEFAULT '',
-                include_cluster INTEGER NOT NULL DEFAULT 1,
-                created_at INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS cluster_nodes (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT UNIQUE NOT NULL,
-                region TEXT NOT NULL DEFAULT '',
-                region_flag TEXT NOT NULL DEFAULT '',
-                api_url TEXT NOT NULL,
-                api_token TEXT NOT NULL DEFAULT '',
-                share_host_override TEXT NOT NULL DEFAULT '',
-                allow_insecure INTEGER NOT NULL DEFAULT 0,
-                enable INTEGER NOT NULL DEFAULT 1,
-                include_in_sub INTEGER NOT NULL DEFAULT 1,
-                node_prefix TEXT NOT NULL DEFAULT '',
-                remark TEXT NOT NULL DEFAULT '',
-                sort_order INTEGER NOT NULL DEFAULT 100,
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
-            );",
-        )?;
-
-        conn.execute(&format!("CREATE INDEX IF NOT EXISTS idx_inbounds_range ON inbounds(id) WHERE {HAS_PORT_RANGE}"), [])?;
-
-        // Lightweight column migrations for older databases
-        {
-            let mut stmt = conn.prepare("PRAGMA table_info(routing_rules)")?;
-            let cols: std::collections::HashSet<String> = stmt
-                .query_map([], |r| r.get::<_, String>(1))?
-                .collect::<rusqlite::Result<_>>()?;
-            if !cols.contains("no_resolve") {
-                conn.execute(
-                    "ALTER TABLE routing_rules ADD COLUMN no_resolve INTEGER NOT NULL DEFAULT 0",
-                    [],
-                )?;
-            }
-            if !cols.contains("override_address") {
-                conn.execute(
-                    "ALTER TABLE routing_rules ADD COLUMN override_address TEXT NOT NULL DEFAULT ''",
-                    [],
-                )?;
-            }
-        }
-        {
-            let mut stmt = conn.prepare("PRAGMA table_info(clients)")?;
-            let cols: std::collections::HashSet<String> = stmt
-                .query_map([], |r| r.get::<_, String>(1))?
-                .collect::<rusqlite::Result<_>>()?;
-            for (col, ddl) in [
-                ("wg_private_key", "ALTER TABLE clients ADD COLUMN wg_private_key TEXT NOT NULL DEFAULT ''"),
-                ("wg_public_key", "ALTER TABLE clients ADD COLUMN wg_public_key TEXT NOT NULL DEFAULT ''"),
-                ("wg_preshared_key", "ALTER TABLE clients ADD COLUMN wg_preshared_key TEXT NOT NULL DEFAULT ''"),
-                ("wg_allowed_ips", "ALTER TABLE clients ADD COLUMN wg_allowed_ips TEXT NOT NULL DEFAULT ''"),
-                ("wg_keepalive", "ALTER TABLE clients ADD COLUMN wg_keepalive INTEGER NOT NULL DEFAULT 25"),
-            ] {
-                if !cols.contains(col) {
-                    conn.execute(ddl, [])?;
-                }
-            }
-        }
-
-        {
-            let mut stmt = conn.prepare("PRAGMA table_info(subscriptions)")?;
-            let cols: std::collections::HashSet<String> = stmt
-                .query_map([], |r| r.get::<_, String>(1))?
-                .collect::<rusqlite::Result<_>>()?;
-            if !cols.contains("template") {
-                conn.execute(
-                    "ALTER TABLE subscriptions ADD COLUMN template TEXT NOT NULL DEFAULT ''",
-                    [],
-                )?;
-            }
-            if !cols.contains("include_cluster") {
-                conn.execute(
-                    "ALTER TABLE subscriptions ADD COLUMN include_cluster INTEGER NOT NULL DEFAULT 1",
-                    [],
-                )?;
-            }
-        }
-
-        // Seed default admin user (`admin` / `admin`) if users table is empty
-        let user_count: i64 = conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
-        if user_count == 0 {
-            let hash = hash_password("admin")?;
-            let now = Utc::now().timestamp_millis();
-            conn.execute(
-                "INSERT INTO users (username, password_hash, updated_at) VALUES (?1, ?2, ?3)",
-                params!["admin", hash, now],
-            )?;
-        }
-
-        // Seed default subscription (`default`) if subscriptions table is empty
-        let sub_count: i64 =
-            conn.query_row("SELECT COUNT(*) FROM subscriptions", [], |r| r.get(0))?;
-        if sub_count == 0 {
-            let now = Utc::now().timestamp_millis();
-            conn.execute(
-                "INSERT INTO subscriptions (sub_id, token, name, enable, created_at) VALUES (?1, ?2, ?3, 1, ?4)",
-                params!["default", generate_random_alnum(22), "默认订阅 / Default", now],
-            )?;
-        }
-
-        // Seed missing keys on first startup and when opening an older database.
         let port = std::env::var("PANEL_PORT").unwrap_or_else(|_| "54321".into());
         let bin = Self::default_shoes_bin_path(&self.data_dir);
-        let config = self.data_dir.join("shoes.config.yaml");
+        let config = self
+            .data_dir
+            .join("shoes.config.yaml")
+            .to_string_lossy()
+            .into_owned();
         let secret = generate_random_alnum(32);
         let instance_id = generate_uuid();
-        {
-            let mut insert =
-                conn.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES (?1, ?2)")?;
-            for (key, value) in [
+
+        self.backend.transaction(move |tx| {
+            match tx.kind() {
+                DbKind::Sqlite => {
+                    tx.execute_batch(
+                        "CREATE TABLE IF NOT EXISTS users (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            username TEXT UNIQUE NOT NULL,
+                            password_hash TEXT NOT NULL,
+                            updated_at INTEGER NOT NULL
+                        );
+
+                        CREATE TABLE IF NOT EXISTS core_minutes (time INTEGER PRIMARY KEY, metrics TEXT NOT NULL);
+                        CREATE TABLE IF NOT EXISTS core_events (time INTEGER NOT NULL, kind TEXT NOT NULL);
+                        CREATE INDEX IF NOT EXISTS core_events_time ON core_events(time);
+                        CREATE TABLE IF NOT EXISTS daily_traffic (
+                            day TEXT PRIMARY KEY,
+                            up_bytes INTEGER NOT NULL,
+                            down_bytes INTEGER NOT NULL
+                        );
+
+                        CREATE TABLE IF NOT EXISTS settings (
+                            key TEXT PRIMARY KEY,
+                            value TEXT NOT NULL
+                        );
+
+                        CREATE TABLE IF NOT EXISTS inbounds (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            tag TEXT UNIQUE NOT NULL,
+                            remark TEXT NOT NULL,
+                            enable INTEGER NOT NULL DEFAULT 1,
+                            listen TEXT NOT NULL DEFAULT '0.0.0.0',
+                            port INTEGER NOT NULL,
+                            protocol TEXT NOT NULL,
+                            protocol_settings TEXT NOT NULL,
+                            stream_settings TEXT NOT NULL,
+                            up_bytes INTEGER NOT NULL DEFAULT 0,
+                            down_bytes INTEGER NOT NULL DEFAULT 0,
+                            total_quota_bytes INTEGER NOT NULL DEFAULT 0,
+                            expiry_time INTEGER NOT NULL DEFAULT 0,
+                            auto_reset_day INTEGER NOT NULL DEFAULT 0,
+                            last_reset_month TEXT NOT NULL DEFAULT '',
+                            created_at INTEGER NOT NULL,
+                            updated_at INTEGER NOT NULL
+                        );
+
+                        CREATE INDEX IF NOT EXISTS idx_inbounds_port ON inbounds(port);
+                        CREATE INDEX IF NOT EXISTS idx_inbounds_reset ON inbounds(auto_reset_day)
+                            WHERE auto_reset_day > 0;
+                        CREATE INDEX IF NOT EXISTS idx_inbounds_expiry ON inbounds(expiry_time)
+                            WHERE enable = 1 AND expiry_time > 0;
+                        CREATE INDEX IF NOT EXISTS idx_inbounds_quota ON inbounds(id)
+                            WHERE enable = 1 AND total_quota_bytes > 0;
+                        DROP INDEX IF EXISTS idx_inbounds_range;
+                        CREATE INDEX IF NOT EXISTS idx_inbounds_port_range ON inbounds(id)
+                            WHERE CASE WHEN json_valid(protocol_settings)
+                                THEN coalesce(json_extract(protocol_settings, '$.port_range'), '') <> '' ELSE 0 END;
+
+                        CREATE TABLE IF NOT EXISTS clients (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            inbound_id INTEGER NOT NULL REFERENCES inbounds(id) ON DELETE CASCADE,
+                            name TEXT NOT NULL,
+                            enable INTEGER NOT NULL DEFAULT 1,
+                            uuid TEXT NOT NULL DEFAULT '',
+                            password TEXT NOT NULL DEFAULT '',
+                            username TEXT NOT NULL DEFAULT '',
+                            flow TEXT NOT NULL DEFAULT '',
+                            sub_id TEXT NOT NULL DEFAULT 'default',
+                            up_bytes INTEGER NOT NULL DEFAULT 0,
+                            down_bytes INTEGER NOT NULL DEFAULT 0,
+                            total_quota_bytes INTEGER NOT NULL DEFAULT 0,
+                            expiry_time INTEGER NOT NULL DEFAULT 0,
+                            comment TEXT NOT NULL DEFAULT '',
+                            created_at INTEGER NOT NULL,
+                            wg_private_key TEXT NOT NULL DEFAULT '',
+                            wg_public_key TEXT NOT NULL DEFAULT '',
+                            wg_preshared_key TEXT NOT NULL DEFAULT '',
+                            wg_allowed_ips TEXT NOT NULL DEFAULT '',
+                            wg_keepalive INTEGER NOT NULL DEFAULT 25
+                        );
+                        CREATE INDEX IF NOT EXISTS idx_clients_inbound ON clients(inbound_id);
+                        CREATE INDEX IF NOT EXISTS idx_clients_sub ON clients(sub_id);
+
+                        CREATE TABLE IF NOT EXISTS certificates (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            name TEXT UNIQUE NOT NULL,
+                            cert_type TEXT NOT NULL,
+                            cert_file TEXT NOT NULL DEFAULT '',
+                            key_file TEXT NOT NULL DEFAULT '',
+                            domains_json TEXT NOT NULL DEFAULT '[]',
+                            email TEXT NOT NULL DEFAULT '',
+                            directory_url TEXT NOT NULL DEFAULT '',
+                            terms_of_service TEXT NOT NULL DEFAULT '',
+                            challenge_type TEXT NOT NULL DEFAULT 'http01',
+                            http01_listen TEXT NOT NULL DEFAULT '0.0.0.0:80',
+                            remark TEXT NOT NULL DEFAULT '',
+                            created_at INTEGER NOT NULL
+                        );
+
+                        CREATE TABLE IF NOT EXISTS outbound_groups (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            name TEXT UNIQUE NOT NULL,
+                            enable INTEGER NOT NULL DEFAULT 1,
+                            group_type TEXT NOT NULL DEFAULT 'selector',
+                            default_member TEXT NOT NULL DEFAULT '',
+                            test_url TEXT NOT NULL DEFAULT 'https://www.gstatic.com/generate_204',
+                            interval_secs INTEGER NOT NULL DEFAULT 300,
+                            timeout_ms INTEGER NOT NULL DEFAULT 5000,
+                            tolerance_ms INTEGER NOT NULL DEFAULT 50,
+                            members_json TEXT NOT NULL DEFAULT '[]',
+                            raw_chains_yaml TEXT NOT NULL DEFAULT '',
+                            remark TEXT NOT NULL DEFAULT ''
+                        );
+
+                        CREATE TABLE IF NOT EXISTS routing_rules (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            priority INTEGER NOT NULL DEFAULT 100,
+                            enable INTEGER NOT NULL DEFAULT 1,
+                            remark TEXT NOT NULL DEFAULT '',
+                            match_type TEXT NOT NULL,
+                            match_value TEXT NOT NULL DEFAULT '',
+                            action TEXT NOT NULL DEFAULT 'allow',
+                            outbound TEXT NOT NULL DEFAULT 'direct',
+                            no_resolve INTEGER NOT NULL DEFAULT 0,
+                            override_address TEXT NOT NULL DEFAULT ''
+                        );
+
+                        CREATE TABLE IF NOT EXISTS dns_groups (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            name TEXT UNIQUE NOT NULL,
+                            enable INTEGER NOT NULL DEFAULT 1,
+                            servers_json TEXT NOT NULL DEFAULT '[]',
+                            hosts_json TEXT NOT NULL DEFAULT '{}',
+                            remark TEXT NOT NULL DEFAULT '',
+                            created_at INTEGER NOT NULL
+                        );
+
+                        CREATE TABLE IF NOT EXISTS rule_source_groups (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            name TEXT UNIQUE NOT NULL,
+                            enable INTEGER NOT NULL DEFAULT 1,
+                            items_json TEXT NOT NULL DEFAULT '[]',
+                            remark TEXT NOT NULL DEFAULT '',
+                            created_at INTEGER NOT NULL
+                        );
+
+                        CREATE TABLE IF NOT EXISTS subscriptions (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            sub_id TEXT UNIQUE NOT NULL,
+                            token TEXT UNIQUE NOT NULL,
+                            name TEXT NOT NULL,
+                            enable INTEGER NOT NULL DEFAULT 1,
+                            template TEXT NOT NULL DEFAULT '',
+                            include_cluster INTEGER NOT NULL DEFAULT 1,
+                            created_at INTEGER NOT NULL
+                        );
+
+                        CREATE TABLE IF NOT EXISTS cluster_nodes (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            name TEXT UNIQUE NOT NULL,
+                            region TEXT NOT NULL DEFAULT '',
+                            region_flag TEXT NOT NULL DEFAULT '',
+                            api_url TEXT NOT NULL,
+                            api_token TEXT NOT NULL DEFAULT '',
+                            share_host_override TEXT NOT NULL DEFAULT '',
+                            allow_insecure INTEGER NOT NULL DEFAULT 0,
+                            enable INTEGER NOT NULL DEFAULT 1,
+                            include_in_sub INTEGER NOT NULL DEFAULT 1,
+                            node_prefix TEXT NOT NULL DEFAULT '',
+                            remark TEXT NOT NULL DEFAULT '',
+                            sort_order INTEGER NOT NULL DEFAULT 100,
+                            created_at INTEGER NOT NULL,
+                            updated_at INTEGER NOT NULL
+                        );",
+                    )?;
+
+                    // Lightweight column migrations for older SQLite databases
+                    {
+                        let cols: HashSet<String> = tx
+                            .query_all("PRAGMA table_info(routing_rules)", sql_params![])?
+                            .into_iter()
+                            .map(|r| r.get_string(1))
+                            .collect::<Result<_>>()?;
+                        if !cols.contains("no_resolve") {
+                            tx.execute(
+                                "ALTER TABLE routing_rules ADD COLUMN no_resolve INTEGER NOT NULL DEFAULT 0",
+                                sql_params![],
+                            )?;
+                        }
+                        if !cols.contains("override_address") {
+                            tx.execute(
+                                "ALTER TABLE routing_rules ADD COLUMN override_address TEXT NOT NULL DEFAULT ''",
+                                sql_params![],
+                            )?;
+                        }
+                    }
+                    {
+                        let cols: HashSet<String> = tx
+                            .query_all("PRAGMA table_info(clients)", sql_params![])?
+                            .into_iter()
+                            .map(|r| r.get_string(1))
+                            .collect::<Result<_>>()?;
+                        for (col, ddl) in [
+                            ("wg_private_key", "ALTER TABLE clients ADD COLUMN wg_private_key TEXT NOT NULL DEFAULT ''"),
+                            ("wg_public_key", "ALTER TABLE clients ADD COLUMN wg_public_key TEXT NOT NULL DEFAULT ''"),
+                            ("wg_preshared_key", "ALTER TABLE clients ADD COLUMN wg_preshared_key TEXT NOT NULL DEFAULT ''"),
+                            ("wg_allowed_ips", "ALTER TABLE clients ADD COLUMN wg_allowed_ips TEXT NOT NULL DEFAULT ''"),
+                            ("wg_keepalive", "ALTER TABLE clients ADD COLUMN wg_keepalive INTEGER NOT NULL DEFAULT 25"),
+                        ] {
+                            if !cols.contains(col) {
+                                tx.execute(ddl, sql_params![])?;
+                            }
+                        }
+                    }
+                    {
+                        let cols: HashSet<String> = tx
+                            .query_all("PRAGMA table_info(subscriptions)", sql_params![])?
+                            .into_iter()
+                            .map(|r| r.get_string(1))
+                            .collect::<Result<_>>()?;
+                        if !cols.contains("template") {
+                            tx.execute(
+                                "ALTER TABLE subscriptions ADD COLUMN template TEXT NOT NULL DEFAULT ''",
+                                sql_params![],
+                            )?;
+                        }
+                        if !cols.contains("include_cluster") {
+                            tx.execute(
+                                "ALTER TABLE subscriptions ADD COLUMN include_cluster INTEGER NOT NULL DEFAULT 1",
+                                sql_params![],
+                            )?;
+                        }
+                    }
+                }
+                DbKind::Postgres => {
+                    tx.execute_batch(
+                        "CREATE TABLE IF NOT EXISTS users (
+                            id BIGSERIAL PRIMARY KEY,
+                            username TEXT UNIQUE NOT NULL,
+                            password_hash TEXT NOT NULL,
+                            updated_at BIGINT NOT NULL
+                        );
+
+                        CREATE TABLE IF NOT EXISTS core_minutes (time BIGINT PRIMARY KEY, metrics TEXT NOT NULL);
+                        CREATE TABLE IF NOT EXISTS core_events (time BIGINT NOT NULL, kind TEXT NOT NULL);
+                        CREATE INDEX IF NOT EXISTS core_events_time ON core_events(time);
+                        CREATE TABLE IF NOT EXISTS daily_traffic (
+                            day TEXT PRIMARY KEY,
+                            up_bytes BIGINT NOT NULL,
+                            down_bytes BIGINT NOT NULL
+                        );
+
+                        CREATE TABLE IF NOT EXISTS settings (
+                            key TEXT PRIMARY KEY,
+                            value TEXT NOT NULL
+                        );
+
+                        CREATE TABLE IF NOT EXISTS inbounds (
+                            id BIGSERIAL PRIMARY KEY,
+                            tag TEXT UNIQUE NOT NULL,
+                            remark TEXT NOT NULL,
+                            enable BIGINT NOT NULL DEFAULT 1,
+                            listen TEXT NOT NULL DEFAULT '0.0.0.0',
+                            port BIGINT NOT NULL,
+                            protocol TEXT NOT NULL,
+                            protocol_settings TEXT NOT NULL,
+                            stream_settings TEXT NOT NULL,
+                            up_bytes BIGINT NOT NULL DEFAULT 0,
+                            down_bytes BIGINT NOT NULL DEFAULT 0,
+                            total_quota_bytes BIGINT NOT NULL DEFAULT 0,
+                            expiry_time BIGINT NOT NULL DEFAULT 0,
+                            auto_reset_day BIGINT NOT NULL DEFAULT 0,
+                            last_reset_month TEXT NOT NULL DEFAULT '',
+                            created_at BIGINT NOT NULL,
+                            updated_at BIGINT NOT NULL
+                        );
+
+                        CREATE INDEX IF NOT EXISTS idx_inbounds_port ON inbounds(port);
+                        CREATE INDEX IF NOT EXISTS idx_inbounds_reset ON inbounds(auto_reset_day)
+                            WHERE auto_reset_day > 0;
+                        CREATE INDEX IF NOT EXISTS idx_inbounds_expiry ON inbounds(expiry_time)
+                            WHERE enable = 1 AND expiry_time > 0;
+                        CREATE INDEX IF NOT EXISTS idx_inbounds_quota ON inbounds(id)
+                            WHERE enable = 1 AND total_quota_bytes > 0;
+                        DROP INDEX IF EXISTS idx_inbounds_range;
+                        CREATE INDEX IF NOT EXISTS idx_inbounds_port_range ON inbounds(id)
+                            WHERE COALESCE(NULLIF(protocol_settings, '')::jsonb ->> 'port_range', '') <> '';
+
+                        CREATE TABLE IF NOT EXISTS clients (
+                            id BIGSERIAL PRIMARY KEY,
+                            inbound_id BIGINT NOT NULL REFERENCES inbounds(id) ON DELETE CASCADE,
+                            name TEXT NOT NULL,
+                            enable BIGINT NOT NULL DEFAULT 1,
+                            uuid TEXT NOT NULL DEFAULT '',
+                            password TEXT NOT NULL DEFAULT '',
+                            username TEXT NOT NULL DEFAULT '',
+                            flow TEXT NOT NULL DEFAULT '',
+                            sub_id TEXT NOT NULL DEFAULT 'default',
+                            up_bytes BIGINT NOT NULL DEFAULT 0,
+                            down_bytes BIGINT NOT NULL DEFAULT 0,
+                            total_quota_bytes BIGINT NOT NULL DEFAULT 0,
+                            expiry_time BIGINT NOT NULL DEFAULT 0,
+                            comment TEXT NOT NULL DEFAULT '',
+                            created_at BIGINT NOT NULL,
+                            wg_private_key TEXT NOT NULL DEFAULT '',
+                            wg_public_key TEXT NOT NULL DEFAULT '',
+                            wg_preshared_key TEXT NOT NULL DEFAULT '',
+                            wg_allowed_ips TEXT NOT NULL DEFAULT '',
+                            wg_keepalive BIGINT NOT NULL DEFAULT 25
+                        );
+                        CREATE INDEX IF NOT EXISTS idx_clients_inbound ON clients(inbound_id);
+                        CREATE INDEX IF NOT EXISTS idx_clients_sub ON clients(sub_id);
+
+                        CREATE TABLE IF NOT EXISTS certificates (
+                            id BIGSERIAL PRIMARY KEY,
+                            name TEXT UNIQUE NOT NULL,
+                            cert_type TEXT NOT NULL,
+                            cert_file TEXT NOT NULL DEFAULT '',
+                            key_file TEXT NOT NULL DEFAULT '',
+                            domains_json TEXT NOT NULL DEFAULT '[]',
+                            email TEXT NOT NULL DEFAULT '',
+                            directory_url TEXT NOT NULL DEFAULT '',
+                            terms_of_service TEXT NOT NULL DEFAULT '',
+                            challenge_type TEXT NOT NULL DEFAULT 'http01',
+                            http01_listen TEXT NOT NULL DEFAULT '0.0.0.0:80',
+                            remark TEXT NOT NULL DEFAULT '',
+                            created_at BIGINT NOT NULL
+                        );
+
+                        CREATE TABLE IF NOT EXISTS outbound_groups (
+                            id BIGSERIAL PRIMARY KEY,
+                            name TEXT UNIQUE NOT NULL,
+                            enable BIGINT NOT NULL DEFAULT 1,
+                            group_type TEXT NOT NULL DEFAULT 'selector',
+                            default_member TEXT NOT NULL DEFAULT '',
+                            test_url TEXT NOT NULL DEFAULT 'https://www.gstatic.com/generate_204',
+                            interval_secs BIGINT NOT NULL DEFAULT 300,
+                            timeout_ms BIGINT NOT NULL DEFAULT 5000,
+                            tolerance_ms BIGINT NOT NULL DEFAULT 50,
+                            members_json TEXT NOT NULL DEFAULT '[]',
+                            raw_chains_yaml TEXT NOT NULL DEFAULT '',
+                            remark TEXT NOT NULL DEFAULT ''
+                        );
+
+                        CREATE TABLE IF NOT EXISTS routing_rules (
+                            id BIGSERIAL PRIMARY KEY,
+                            priority BIGINT NOT NULL DEFAULT 100,
+                            enable BIGINT NOT NULL DEFAULT 1,
+                            remark TEXT NOT NULL DEFAULT '',
+                            match_type TEXT NOT NULL,
+                            match_value TEXT NOT NULL DEFAULT '',
+                            action TEXT NOT NULL DEFAULT 'allow',
+                            outbound TEXT NOT NULL DEFAULT 'direct',
+                            no_resolve BIGINT NOT NULL DEFAULT 0,
+                            override_address TEXT NOT NULL DEFAULT ''
+                        );
+
+                        CREATE TABLE IF NOT EXISTS dns_groups (
+                            id BIGSERIAL PRIMARY KEY,
+                            name TEXT UNIQUE NOT NULL,
+                            enable BIGINT NOT NULL DEFAULT 1,
+                            servers_json TEXT NOT NULL DEFAULT '[]',
+                            hosts_json TEXT NOT NULL DEFAULT '{}',
+                            remark TEXT NOT NULL DEFAULT '',
+                            created_at BIGINT NOT NULL
+                        );
+
+                        CREATE TABLE IF NOT EXISTS rule_source_groups (
+                            id BIGSERIAL PRIMARY KEY,
+                            name TEXT UNIQUE NOT NULL,
+                            enable BIGINT NOT NULL DEFAULT 1,
+                            items_json TEXT NOT NULL DEFAULT '[]',
+                            remark TEXT NOT NULL DEFAULT '',
+                            created_at BIGINT NOT NULL
+                        );
+
+                        CREATE TABLE IF NOT EXISTS subscriptions (
+                            id BIGSERIAL PRIMARY KEY,
+                            sub_id TEXT UNIQUE NOT NULL,
+                            token TEXT UNIQUE NOT NULL,
+                            name TEXT NOT NULL,
+                            enable BIGINT NOT NULL DEFAULT 1,
+                            template TEXT NOT NULL DEFAULT '',
+                            include_cluster BIGINT NOT NULL DEFAULT 1,
+                            created_at BIGINT NOT NULL
+                        );
+
+                        CREATE TABLE IF NOT EXISTS cluster_nodes (
+                            id BIGSERIAL PRIMARY KEY,
+                            name TEXT UNIQUE NOT NULL,
+                            region TEXT NOT NULL DEFAULT '',
+                            region_flag TEXT NOT NULL DEFAULT '',
+                            api_url TEXT NOT NULL,
+                            api_token TEXT NOT NULL DEFAULT '',
+                            share_host_override TEXT NOT NULL DEFAULT '',
+                            allow_insecure BIGINT NOT NULL DEFAULT 0,
+                            enable BIGINT NOT NULL DEFAULT 1,
+                            include_in_sub BIGINT NOT NULL DEFAULT 1,
+                            node_prefix TEXT NOT NULL DEFAULT '',
+                            remark TEXT NOT NULL DEFAULT '',
+                            sort_order BIGINT NOT NULL DEFAULT 100,
+                            created_at BIGINT NOT NULL,
+                            updated_at BIGINT NOT NULL
+                        );
+
+                        ALTER TABLE routing_rules ADD COLUMN IF NOT EXISTS no_resolve BIGINT NOT NULL DEFAULT 0;
+                        ALTER TABLE routing_rules ADD COLUMN IF NOT EXISTS override_address TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE clients ADD COLUMN IF NOT EXISTS wg_private_key TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE clients ADD COLUMN IF NOT EXISTS wg_public_key TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE clients ADD COLUMN IF NOT EXISTS wg_preshared_key TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE clients ADD COLUMN IF NOT EXISTS wg_allowed_ips TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE clients ADD COLUMN IF NOT EXISTS wg_keepalive BIGINT NOT NULL DEFAULT 25;
+                        ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS template TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS include_cluster BIGINT NOT NULL DEFAULT 1;",
+                    )?;
+                }
+            }
+
+            // Seed default admin user (`admin` / `admin`) if users table is empty
+            let user_count = tx.query_one("SELECT COUNT(*) FROM users", sql_params![])?.get_i64(0)?;
+            if user_count == 0 {
+                let hash = hash_password("admin")?;
+                let now = Utc::now().timestamp_millis();
+                tx.execute(
+                    "INSERT INTO users (username, password_hash, updated_at) VALUES (?1, ?2, ?3)",
+                    sql_params!["admin", hash, now],
+                )?;
+            }
+
+            // Seed default subscription (`default`) if subscriptions table is empty
+            let sub_count = tx
+                .query_one("SELECT COUNT(*) FROM subscriptions", sql_params![])?
+                .get_i64(0)?;
+            if sub_count == 0 {
+                let now = Utc::now().timestamp_millis();
+                tx.execute(
+                    "INSERT INTO subscriptions (sub_id, token, name, enable, created_at) VALUES (?1, ?2, ?3, 1, ?4)",
+                    sql_params!["default", generate_random_alnum(22), "默认订阅 / Default", now],
+                )?;
+            }
+
+            // Seed missing keys in a single multi-row statement on first startup or older DB open.
+            let defaults = [
                 ("panel_listen", "0.0.0.0"),
                 ("panel_port", port.as_str()),
                 ("panel_base_path", "/"),
@@ -334,7 +795,7 @@ impl Database {
                 ("public_host", ""),
                 ("sub_public_url", ""),
                 ("shoes_bin_path", bin.as_str()),
-                ("shoes_config_path", config.to_string_lossy().as_ref()),
+                ("shoes_config_path", config.as_str()),
                 ("clash_api_addr", "127.0.0.1:19090"),
                 ("clash_api_secret", secret.as_str()),
                 ("shoes_auto_start", "true"),
@@ -346,18 +807,29 @@ impl Database {
                 ("tg_bot_token", ""),
                 ("tg_chat_id", ""),
                 ("tg_backup_enabled", "false"),
+                ("tg_bot_config_json", "{}"),
+                ("totp_enabled", "false"),
+                ("totp_secret", ""),
+                ("totp_pending_secret", ""),
+                ("totp_recovery_hashes", "[]"),
+                ("totp_last_used_step", ""),
                 ("core_global_settings", "{}"),
                 ("cluster_instance_id", instance_id.as_str()),
                 ("cluster_local_name", ""),
                 ("cluster_local_region", ""),
                 ("cluster_local_region_flag", ""),
                 ("cluster_api_token", ""),
-            ] {
-                insert.execute(params![key, value])?;
+            ];
+            let sql = build_settings_batch_sql(defaults.len(), false);
+            let mut vals = Vec::with_capacity(defaults.len() * 2);
+            for (k, v) in defaults {
+                vals.push(SqlVal::from(k));
+                vals.push(SqlVal::from(v));
             }
-        }
-        conn.commit()?;
-        Ok(())
+            tx.execute(&sql, &vals)?;
+
+            Ok(())
+        })
     }
 
     pub fn default_shoes_bin_path(data_dir: &Path) -> String {
@@ -392,15 +864,14 @@ impl Database {
     // ==================== Auth & Users ====================
 
     pub fn verify_user(&self, username: &str, password: &str) -> Result<bool> {
-        let conn = self.conn.lock();
-        let hash: Option<String> = conn
-            .query_row(
+        let hash = self
+            .backend
+            .query_opt(
                 "SELECT password_hash FROM users WHERE username = ?1",
-                params![username],
-                |r| r.get(0),
-            )
-            .optional()?;
-        drop(conn);
+                sql_params![username],
+            )?
+            .map(|r| r.get_string(0))
+            .transpose()?;
         Ok(match hash {
             Some(h) => verify_password(password, &h),
             None => false,
@@ -408,26 +879,26 @@ impl Database {
     }
 
     pub fn get_admin_username(&self) -> Result<String> {
-        let conn = self.conn.lock();
-        let u: String = conn.query_row("SELECT username FROM users ORDER BY id ASC LIMIT 1", [], |r| {
-            r.get(0)
-        })?;
-        Ok(u)
+        self.backend
+            .query_one("SELECT username FROM users ORDER BY id ASC LIMIT 1", sql_params![])?
+            .get_string(0)
     }
 
     pub fn is_default_credentials(&self) -> bool {
-        let conn = self.conn.lock();
-        let res: Option<(String, String)> = conn
-            .query_row(
-                "SELECT username, password_hash FROM users ORDER BY id ASC LIMIT 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .ok()
-            .flatten();
-        drop(conn);
-        matches!(res, Some((u, h)) if u == "admin" && verify_password("admin", &h))
+        let row = match self.backend.query_opt(
+            "SELECT username, password_hash FROM users ORDER BY id ASC LIMIT 1",
+            sql_params![],
+        ) {
+            Ok(Some(r)) => r,
+            _ => return false,
+        };
+        let Ok(u) = row.get_string(0) else {
+            return false;
+        };
+        let Ok(h) = row.get_string(1) else {
+            return false;
+        };
+        u == "admin" && verify_password("admin", &h)
     }
 
     pub fn update_credentials(
@@ -436,7 +907,7 @@ impl Database {
         new_username: &str,
         new_password: &str,
     ) -> Result<()> {
-        let new_username = new_username.trim();
+        let new_username = new_username.trim().to_string();
         if new_username.is_empty() {
             return Err(anyhow!("Username must not be empty"));
         }
@@ -447,12 +918,14 @@ impl Database {
         if changing_password && new_password.len() < 4 {
             return Err(anyhow!("Password must be at least 4 characters"));
         }
-        let conn = self.conn.lock();
-        let (id, existing_user, existing_hash): (i64, String, String) = conn.query_row(
+        let row = self.backend.query_one(
             "SELECT id, username, password_hash FROM users ORDER BY id ASC LIMIT 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            sql_params![],
         )?;
+        let id = row.get_i64(0)?;
+        let existing_user = row.get_string(1)?;
+        let existing_hash = row.get_string(2)?;
+
         if let Some(curr) = current_password {
             if !verify_password(curr, &existing_hash) {
                 return Err(anyhow!("Current password is incorrect"));
@@ -467,9 +940,9 @@ impl Database {
             existing_hash
         };
         let now = Utc::now().timestamp_millis();
-        conn.execute(
+        self.backend.execute(
             "UPDATE users SET username = ?1, password_hash = ?2, updated_at = ?3 WHERE id = ?4",
-            params![new_username, final_hash, now, id],
+            sql_params![new_username, final_hash, now, id],
         )?;
         Ok(())
     }
@@ -477,13 +950,12 @@ impl Database {
     // ==================== Panel Settings ====================
 
     pub fn get_settings(&self) -> Result<PanelSettings> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT key, value FROM settings")?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-        let mut map = HashMap::new();
+        let rows = self
+            .backend
+            .query_all("SELECT key, value FROM settings", sql_params![])?;
+        let mut map = HashMap::with_capacity(rows.len());
         for row in rows {
-            let (k, v) = row?;
-            map.insert(k, v);
+            map.insert(row.get_string(0)?, row.get_string(1)?);
         }
 
         let mut get = |key: &str| {
@@ -519,6 +991,10 @@ impl Database {
             tg_bot_token: map.remove("tg_bot_token").unwrap_or_default(),
             tg_chat_id: map.remove("tg_chat_id").unwrap_or_default(),
             tg_backup_enabled: map.remove("tg_backup_enabled").as_deref() == Some("true"),
+            tg_bot: map
+                .remove("tg_bot_config_json")
+                .and_then(|raw| serde_json::from_str::<TelegramBotConfig>(&raw).ok())
+                .unwrap_or_default(),
             core_global: map
                 .remove("core_global_settings")
                 .and_then(|raw| serde_json::from_str::<CoreGlobalSettings>(&raw).ok())
@@ -532,22 +1008,85 @@ impl Database {
     }
 
     pub fn clash_api_settings(&self) -> Result<(String, String)> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare_cached(
+        let row = self.backend.query_one(
             "SELECT addr.value, secret.value FROM settings AS addr, settings AS secret
              WHERE addr.key = 'clash_api_addr' AND secret.key = 'clash_api_secret'",
+            sql_params![],
         )?;
-        Ok(stmt.query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?)
+        Ok((row.get_string(0)?, row.get_string(1)?))
+    }
+
+    fn insert_batch_tx(
+        tx: &mut SqlTx<'_>,
+        table: &str,
+        cols: &[&str],
+        rows: &[Vec<SqlVal>],
+    ) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let ncols = cols.len();
+        let cols_sql = cols.join(", ");
+        let batch_rows = (800 / ncols).clamp(1, 100);
+        for chunk in rows.chunks(batch_rows) {
+            let mut groups = Vec::with_capacity(chunk.len());
+            let mut flat_params = Vec::with_capacity(chunk.len() * ncols);
+            for (r_idx, row) in chunk.iter().enumerate() {
+                let base = r_idx * ncols;
+                let group = (1..=ncols)
+                    .map(|c| format!("?{}", base + c))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                groups.push(format!("({group})"));
+                flat_params.extend(row.iter().cloned());
+            }
+            let sql = format!(
+                "INSERT INTO {table} ({cols_sql}) VALUES {}",
+                groups.join(", ")
+            );
+            tx.execute(&sql, &flat_params)?;
+        }
+        Ok(())
     }
 
     pub fn backup_snapshot(&self) -> Result<Vec<u8>> {
-        let conn = self.conn.lock();
-        let snapshot = conn.serialize(rusqlite::DatabaseName::Main)?;
-        Ok(snapshot.to_vec())
+        if let Some(res) = self.backend.with_sqlite_conn(|conn| {
+            let snapshot = conn.serialize(rusqlite::DatabaseName::Main)?;
+            Ok(snapshot.to_vec())
+        }) {
+            return res;
+        }
+
+        // PostgreSQL: stream a consistent REPEATABLE READ READ ONLY snapshot over a
+        // dedicated short-lived PG connection directly into a temporary SQLite `.db`,
+        // avoiding main-worker blocking and keeping RAM usage O(batch_size).
+        let staging = tempfile::tempdir_in(&self.data_dir)?;
+        let temp_path = staging.path().join("pg-export.db");
+        let temp_db = Database::open(&temp_path, &self.data_dir)?;
+        temp_db
+            .backend
+            .with_sqlite_conn(|conn| {
+                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let mut wrapped = SqlTx::Sqlite(tx);
+                for &(table, _) in ALL_TABLES_COLUMNS.iter().rev() {
+                    wrapped.execute(&format!("DELETE FROM {table}"), sql_params![])?;
+                }
+                self.backend
+                    .stream_postgres_snapshot(ALL_TABLES_COLUMNS, |table, cols, batch| {
+                        Self::insert_batch_tx(&mut wrapped, table, cols, batch)
+                    })?;
+                if let SqlTx::Sqlite(tx) = wrapped {
+                    tx.commit()?;
+                }
+                Ok(())
+            })
+            .transpose()?;
+        temp_db.backup_snapshot()
     }
 
     /// Validates an uploaded SQLite backup image, creates a safety pre-restore snapshot,
-    /// restores atomically via SQLite's online Backup API, and re-runs schema seeding.
+    /// restores atomically (via SQLite's online Backup API on SQLite, or a single atomic
+    /// transaction + sequence sync on PostgreSQL), and preserves full schema compatibility.
     pub fn restore_from_bytes(&self, raw_bytes: &[u8]) -> Result<String> {
         use std::io::Write;
 
@@ -570,13 +1109,15 @@ impl Database {
             .query_row("PRAGMA integrity_check", [], |r| r.get(0))
             .context("Failed to run SQLite integrity_check")?;
         if !integrity.eq_ignore_ascii_case("ok") {
-            return Err(anyhow!("Uploaded SQLite database failed integrity check: {integrity}"));
+            return Err(anyhow!(
+                "Uploaded SQLite database failed integrity check: {integrity}"
+            ));
         }
 
         for required in ["users", "settings", "inbounds"] {
             let exists: i64 = src_conn.query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
-                params![required],
+                rusqlite::params![required],
                 |r| r.get(0),
             )?;
             if exists == 0 {
@@ -593,7 +1134,13 @@ impl Database {
 
         // Run migrations and exercise the panel's read paths on the private copy.
         // A structurally valid SQLite file can still have an incompatible panel schema.
-        let candidate = Self { conn: Mutex::new(src_conn), data_dir: self.data_dir.clone() };
+        let candidate = Self {
+            backend: SqlBackend::Sqlite {
+                conn: parking_lot::Mutex::new(src_conn),
+                path_display: candidate_path.to_string_lossy().into_owned(),
+            },
+            data_dir: self.data_dir.clone(),
+        };
         candidate.init_schema()?;
         candidate.get_settings()?;
         candidate.list_inbounds()?;
@@ -606,41 +1153,118 @@ impl Database {
         candidate.list_cluster_nodes()?;
         candidate.core_history()?;
         candidate.daily_traffic()?;
-        let src_conn = candidate.conn.into_inner();
-        src_conn.query_row("SELECT id, username, password_hash, updated_at FROM users ORDER BY id LIMIT 1", [], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?))
-        })?;
+
+        // Verify users table and foreign key integrity on the validated SQLite candidate
+        let src_conn = candidate
+            .backend
+            .into_sqlite_conn()
+            .ok_or_else(|| anyhow!("internal error: expected SQLite candidate"))?;
+        src_conn.query_row(
+            "SELECT id, username, password_hash, updated_at FROM users ORDER BY id LIMIT 1",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            },
+        )?;
         anyhow::ensure!(
             !src_conn.prepare("PRAGMA foreign_key_check")?.exists([])?,
             "Uploaded database contains broken foreign key references"
         );
 
+        // Save pre-restore safety backup (.db)
         let backup_dir = self.data_dir.join("backups");
         std::fs::create_dir_all(&backup_dir)?;
         let pre_name = format!(
             "pre-restore-{}-{}.db",
-            Utc::now().format("%Y%m%d-%H%M%S"), generate_uuid()
+            Utc::now().format("%Y%m%d-%H%M%S"),
+            generate_uuid()
         );
         let pre_path = backup_dir.join(&pre_name);
-        let mut temp_backup = tempfile::NamedTempFile::new_in(backup_dir)?;
-        let mut dst_conn = self.conn.lock();
-        {
-            let snapshot = dst_conn.serialize(rusqlite::DatabaseName::Main)?;
-            temp_backup.write_all(&snapshot)?;
-            temp_backup.as_file().sync_all()?;
+        let mut temp_backup = tempfile::NamedTempFile::new_in(&backup_dir)?;
+
+        match self.backend.kind() {
+            DbKind::Sqlite => {
+                self.backend
+                    .with_sqlite_conn(|dst_conn| {
+                        let snapshot = dst_conn.serialize(rusqlite::DatabaseName::Main)?;
+                        temp_backup.write_all(&snapshot)?;
+                        temp_backup.as_file().sync_all()?;
+                        temp_backup.persist_noclobber(&pre_path)?;
+                        let backup = rusqlite::backup::Backup::new(&src_conn, dst_conn)
+                            .context("Failed to initialize SQLite restore backup handle")?;
+                        backup
+                            .run_to_completion(128, std::time::Duration::from_millis(5), None)
+                            .context("SQLite restore failed")?;
+                        Ok(())
+                    })
+                    .transpose()?;
+                Ok(pre_name)
+            }
+            DbKind::Postgres => {
+                // Capture live PG snapshot into pre-restore-*.db via dedicated connection
+                let live_snapshot = self.backup_snapshot()?;
+                temp_backup.write_all(&live_snapshot)?;
+                temp_backup.as_file().sync_all()?;
+                temp_backup.persist_noclobber(&pre_path)?;
+
+                // Stream all 14 validated tables in batches directly from SQLite into one atomic
+                // PostgreSQL transaction using chunked multi-row INSERTs (O(batch_size) RAM).
+                self.backend
+                    .transaction(move |tx| {
+                        for &(table, _) in ALL_TABLES_COLUMNS.iter().rev() {
+                            tx.execute(&format!("DELETE FROM {table}"), sql_params![])?;
+                        }
+                        for &(table, cols) in ALL_TABLES_COLUMNS {
+                            let cols_sql = cols.join(", ");
+                            let batch_rows = (800 / cols.len()).clamp(1, 100);
+                            let mut stmt = src_conn.prepare(&format!("SELECT {cols_sql} FROM {table}"))?;
+                            let col_count = stmt.column_count();
+                            let mut rows_cursor = stmt.query([])?;
+                            let mut batch: Vec<Vec<SqlVal>> = Vec::with_capacity(batch_rows);
+                            while let Some(r) = rows_cursor.next()? {
+                                let mut vals = Vec::with_capacity(col_count);
+                                for i in 0..col_count {
+                                    let val = match r.get_ref(i)? {
+                                        rusqlite::types::ValueRef::Null => SqlVal::OptText(None),
+                                        rusqlite::types::ValueRef::Integer(v) => SqlVal::Int(v),
+                                        rusqlite::types::ValueRef::Real(f) => {
+                                            SqlVal::Text(f.to_string())
+                                        }
+                                        rusqlite::types::ValueRef::Text(b)
+                                        | rusqlite::types::ValueRef::Blob(b) => {
+                                            SqlVal::Text(String::from_utf8_lossy(b).into_owned())
+                                        }
+                                    };
+                                    vals.push(val);
+                                }
+                                batch.push(vals);
+                                if batch.len() >= batch_rows {
+                                    Self::insert_batch_tx(tx, table, cols, &batch)?;
+                                    batch.clear();
+                                }
+                            }
+                            if !batch.is_empty() {
+                                Self::insert_batch_tx(tx, table, cols, &batch)?;
+                            }
+                        }
+                        for &table in SERIAL_TABLES {
+                            Self::reset_pg_sequence_full(tx, table)?;
+                        }
+                        Ok(())
+                    })
+                    .context("PostgreSQL restore transaction failed")?;
+                Ok(pre_name)
+            }
         }
-        temp_backup.persist_noclobber(&pre_path)?;
-        let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)
-            .context("Failed to initialize SQLite restore backup handle")?;
-        backup.run_to_completion(128, std::time::Duration::from_millis(5), None)
-            .context("SQLite restore failed")?;
-        Ok(pre_name)
     }
 
     pub fn save_settings(&self, s: &PanelSettings) -> Result<()> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        let pairs = [
+        let pairs: Vec<(&'static str, String)> = vec![
             ("panel_listen", s.panel_listen.trim().to_string()),
             ("panel_port", s.panel_port.to_string()),
             ("panel_base_path", normalize_base_path(&s.panel_base_path)),
@@ -677,6 +1301,10 @@ impl Database {
                 if s.tg_backup_enabled { "true" } else { "false" }.to_string(),
             ),
             (
+                "tg_bot_config_json",
+                serde_json::to_string(&s.tg_bot).unwrap_or_else(|_| "{}".to_string()),
+            ),
+            (
                 "core_global_settings",
                 serde_json::to_string(&s.core_global).unwrap_or_else(|_| "{}".to_string()),
             ),
@@ -685,28 +1313,277 @@ impl Database {
                 serde_json::to_string(&s.sub_template).unwrap_or_else(|_| "{}".to_string()),
             ),
         ];
+        let sql = build_settings_batch_sql(pairs.len(), true);
+        let mut vals = Vec::with_capacity(pairs.len() * 2);
         for (k, v) in pairs {
-            tx.execute(
-                "INSERT INTO settings (key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![k, v],
-            )?;
+            vals.push(SqlVal::from(k));
+            vals.push(SqlVal::from(v));
         }
-        tx.commit()?;
+        self.backend.execute(&sql, &vals)?;
+        Ok(())
+    }
+
+    // ==================== 2FA (TOTP + Recovery Codes) ====================
+
+    fn verify_admin_password_tx(tx: &mut SqlTx<'_>, password: &str) -> Result<String> {
+        let row = tx.query_one(
+            "SELECT username, password_hash FROM users ORDER BY id ASC LIMIT 1",
+            sql_params![],
+        )?;
+        let username = row.get_string(0)?;
+        let hash = row.get_string(1)?;
+        if !verify_password(password, &hash) {
+            return Err(anyhow!("Current password is incorrect"));
+        }
+        Ok(username)
+    }
+
+    /// Returns `(totp_enabled, recovery_codes_remaining)` in a single query.
+    pub fn get_totp_status(&self) -> Result<(bool, usize)> {
+        let rows = self.backend.query_all(
+            "SELECT key, value FROM settings WHERE key IN ('totp_enabled', 'totp_recovery_hashes')",
+            sql_params![],
+        )?;
+        let mut enabled = false;
+        let mut remaining = 0usize;
+        for row in rows {
+            let k = row.get_string(0)?;
+            let v = row.get_string(1)?;
+            match k.as_str() {
+                "totp_enabled" => enabled = v.trim() == "true",
+                "totp_recovery_hashes" => {
+                    remaining = serde_json::from_str::<Vec<String>>(&v)
+                        .map(|v| v.len())
+                        .unwrap_or(0);
+                }
+                _ => {}
+            }
+        }
+        Ok((enabled, if enabled { remaining } else { 0 }))
+    }
+
+    /// Generates a new pending Base32 TOTP secret and returns `(secret_b32, otpauth_uri, account)`.
+    /// Does not activate 2FA until `enable_totp` confirms a valid 6-digit code.
+    pub fn begin_totp_setup(&self) -> Result<(String, String, String)> {
+        let secret = generate_totp_secret();
+        let username = self.get_admin_username()?;
+        self.backend.execute(
+            "INSERT INTO settings (key, value) VALUES ('totp_pending_secret', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            sql_params![secret.clone()],
+        )?;
+        let uri = build_otpauth_uri("ShoesPanel", &username, &secret);
+        Ok((secret, uri, username))
+    }
+
+    /// Activates 2FA after verifying `current_password` and a valid 6-digit `code` against the pending secret.
+    /// Returns 8 plaintext single-use recovery codes (only returned once; SHA-256 hashes are stored).
+    pub fn enable_totp(&self, current_password: &str, code: &str) -> Result<Vec<String>> {
+        let current_password = current_password.to_string();
+        let code = code.to_string();
+        self.backend.transaction(move |tx| {
+            Self::verify_admin_password_tx(tx, &current_password)?;
+
+            let pending = tx
+                .query_opt(
+                    "SELECT value FROM settings WHERE key = 'totp_pending_secret'",
+                    sql_params![],
+                )?
+                .map(|r| r.get_string(0))
+                .transpose()?
+                .unwrap_or_default();
+            if pending.trim().is_empty() {
+                return Err(anyhow!(
+                    "No pending 2FA setup found; generate a QR code first"
+                ));
+            }
+            validate_totp_secret_nonempty(&pending)?;
+
+            let now_secs = Utc::now().timestamp();
+            let Some(matched_step) = verify_totp_code_with_window(&pending, &code, now_secs, None)?
+            else {
+                return Err(anyhow!("Invalid 6-digit verification code"));
+            };
+
+            let (plain_codes, hashes) = generate_recovery_codes();
+            let hashes_json = serde_json::to_string(&hashes)?;
+            let step_str = matched_step.to_string();
+
+            let pairs = [
+                ("totp_enabled", "true"),
+                ("totp_secret", pending.trim()),
+                ("totp_pending_secret", ""),
+                ("totp_recovery_hashes", hashes_json.as_str()),
+                ("totp_last_used_step", step_str.as_str()),
+            ];
+            let sql = build_settings_batch_sql(pairs.len(), true);
+            let mut vals = Vec::with_capacity(pairs.len() * 2);
+            for (k, v) in pairs {
+                vals.push(SqlVal::from(k));
+                vals.push(SqlVal::from(v));
+            }
+            tx.execute(&sql, &vals)?;
+            Ok(plain_codes)
+        })
+    }
+
+    /// Atomically verifies a login 2FA code (6-digit TOTP with replay guard, or 8-char recovery code).
+    pub fn verify_login_totp(&self, candidate: &str) -> Result<TotpVerifyOutcome> {
+        let candidate = candidate.to_string();
+        self.backend
+            .transaction(move |tx| Self::verify_totp_or_recovery_tx(tx, &candidate, true))
+    }
+
+    fn verify_totp_or_recovery_tx(
+        tx: &mut SqlTx<'_>,
+        candidate: &str,
+        allow_recovery: bool,
+    ) -> Result<TotpVerifyOutcome> {
+        let mut enabled = false;
+        let mut secret = String::new();
+        let mut recovery_raw = String::new();
+        let mut last_step: Option<i64> = None;
+
+        let rows = tx.query_all(
+            "SELECT key, value FROM settings WHERE key IN (
+                'totp_enabled', 'totp_secret', 'totp_recovery_hashes', 'totp_last_used_step'
+            )",
+            sql_params![],
+        )?;
+        for row in rows {
+            let k = row.get_string(0)?;
+            let v = row.get_string(1)?;
+            match k.as_str() {
+                "totp_enabled" => enabled = v.trim() == "true",
+                "totp_secret" => secret = v,
+                "totp_recovery_hashes" => recovery_raw = v,
+                "totp_last_used_step" => last_step = v.trim().parse::<i64>().ok(),
+                _ => {}
+            }
+        }
+
+        if !enabled || secret.trim().is_empty() {
+            return Ok(TotpVerifyOutcome::NotEnabled);
+        }
+
+        let cand = candidate.trim();
+        if cand.is_empty() {
+            return Ok(TotpVerifyOutcome::Invalid);
+        }
+
+        let now_secs = Utc::now().timestamp();
+        if let Some(step) = verify_totp_code_with_window(&secret, cand, now_secs, last_step)? {
+            let new_last = last_step.map_or(step, |prev| prev.max(step));
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES ('totp_last_used_step', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                sql_params![new_last.to_string()],
+            )?;
+            return Ok(TotpVerifyOutcome::ValidTotp);
+        }
+
+        if allow_recovery {
+            let hashes: Vec<String> = serde_json::from_str(&recovery_raw).unwrap_or_default();
+            if let Some(remaining) = consume_recovery_code(cand, &hashes) {
+                let rem_len = remaining.len();
+                let updated_json = serde_json::to_string(&remaining)?;
+                tx.execute(
+                    "INSERT INTO settings (key, value) VALUES ('totp_recovery_hashes', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    sql_params![updated_json],
+                )?;
+                return Ok(TotpVerifyOutcome::ValidRecovery { remaining: rem_len });
+            }
+        }
+
+        Ok(TotpVerifyOutcome::Invalid)
+    }
+
+    /// Disables 2FA from the web UI (requires both current password and a valid TOTP or recovery code).
+    pub fn disable_totp_authenticated(&self, current_password: &str, code: &str) -> Result<()> {
+        let current_password = current_password.to_string();
+        let code = code.to_string();
+        self.backend.transaction(move |tx| {
+            Self::verify_admin_password_tx(tx, &current_password)?;
+            match Self::verify_totp_or_recovery_tx(tx, &code, true)? {
+                TotpVerifyOutcome::NotEnabled => return Ok(()),
+                TotpVerifyOutcome::ValidTotp | TotpVerifyOutcome::ValidRecovery { .. } => {}
+                TotpVerifyOutcome::Invalid => {
+                    return Err(anyhow!("Invalid 2FA code or recovery code"));
+                }
+            }
+            Self::clear_totp_fields_tx(tx)?;
+            Ok(())
+        })
+    }
+
+    /// Regenerates 8 fresh recovery codes (requires current password + valid 6-digit TOTP code).
+    pub fn regenerate_totp_recovery_codes(
+        &self,
+        current_password: &str,
+        code: &str,
+    ) -> Result<Vec<String>> {
+        let current_password = current_password.to_string();
+        let code = code.to_string();
+        self.backend.transaction(move |tx| {
+            Self::verify_admin_password_tx(tx, &current_password)?;
+            match Self::verify_totp_or_recovery_tx(tx, &code, false)? {
+                TotpVerifyOutcome::NotEnabled => {
+                    return Err(anyhow!("2FA (TOTP) is not enabled"));
+                }
+                TotpVerifyOutcome::ValidTotp => {}
+                _ => return Err(anyhow!("Invalid 6-digit TOTP code")),
+            }
+            let (plain_codes, hashes) = generate_recovery_codes();
+            let hashes_json = serde_json::to_string(&hashes)?;
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES ('totp_recovery_hashes', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                sql_params![hashes_json],
+            )?;
+            Ok(plain_codes)
+        })
+    }
+
+    /// Emergency CLI-only disable (`shoes-panel totp disable` / `s-ui` option 18).
+    pub fn disable_totp_force_cli(&self) -> Result<bool> {
+        let (was_enabled, _) = self.get_totp_status()?;
+        self.backend
+            .transaction(|tx| Self::clear_totp_fields_tx(tx))?;
+        Ok(was_enabled)
+    }
+
+    fn clear_totp_fields_tx(tx: &mut SqlTx<'_>) -> Result<()> {
+        let pairs = [
+            ("totp_enabled", "false"),
+            ("totp_secret", ""),
+            ("totp_pending_secret", ""),
+            ("totp_recovery_hashes", "[]"),
+            ("totp_last_used_step", ""),
+        ];
+        let sql = build_settings_batch_sql(pairs.len(), true);
+        let mut vals = Vec::with_capacity(pairs.len() * 2);
+        for (k, v) in pairs {
+            vals.push(SqlVal::from(k));
+            vals.push(SqlVal::from(v));
+        }
+        tx.execute(&sql, &vals)?;
         Ok(())
     }
 
     pub fn set_setting_kv(&self, key: &str, value: &str) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute(
+        self.backend.execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![key, value],
+            sql_params![key, value],
         )?;
         Ok(())
     }
 
-    pub fn save_sub_template(&self, tpl: &SubscriptionTemplateConfig) -> Result<SubscriptionTemplateConfig> {
+    pub fn save_sub_template(
+        &self,
+        tpl: &SubscriptionTemplateConfig,
+    ) -> Result<SubscriptionTemplateConfig> {
         let mut norm = tpl.clone();
         norm.preset = match norm.preset.trim().to_ascii_lowercase().as_str() {
             "global_direct" | "bypass_cn" | "streaming" => norm.preset.trim().to_ascii_lowercase(),
@@ -720,22 +1597,22 @@ impl Database {
     // ==================== Inbounds & Clients (Two-Layer Model) ====================
 
     pub fn inbound_totals(&self) -> Result<InboundTotals> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare_cached(
-            "SELECT COALESCE(SUM(up_bytes), 0), COALESCE(SUM(down_bytes), 0),
-                    COUNT(*), COUNT(CASE WHEN enable <> 0 THEN 1 END),
+        let r = self.backend.query_one(
+            "SELECT CAST(COALESCE(SUM(up_bytes), 0) AS BIGINT),
+                    CAST(COALESCE(SUM(down_bytes), 0) AS BIGINT),
+                    COUNT(*),
+                    COUNT(CASE WHEN enable <> 0 THEN 1 END),
                     (SELECT COUNT(*) FROM clients)
              FROM inbounds",
+            sql_params![],
         )?;
-        Ok(stmt.query_row([], |r| {
-            Ok(InboundTotals {
-                up_bytes: r.get(0)?,
-                down_bytes: r.get(1)?,
-                inbounds_total: r.get(2)?,
-                inbounds_enabled: r.get(3)?,
-                clients_total: r.get(4)?,
-            })
-        })?)
+        Ok(InboundTotals {
+            up_bytes: r.get_i64(0)?,
+            down_bytes: r.get_i64(1)?,
+            inbounds_total: r.get_i64(2)?,
+            inbounds_enabled: r.get_i64(3)?,
+            clients_total: r.get_i64(4)?,
+        })
     }
 
     pub fn list_inbounds(&self) -> Result<Vec<Inbound>> {
@@ -747,94 +1624,97 @@ impl Database {
     }
 
     fn read_inbounds(&self, id: Option<i64>) -> Result<Vec<Inbound>> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        let inbounds = Self::select_inbounds(&tx, id)?;
-        tx.commit()?;
-        Ok(inbounds)
+        self.backend
+            .read_transaction(move |tx| Self::select_inbounds_tx(tx, id))
     }
 
-    fn require_inbound(conn: &Connection, id: i64) -> Result<Inbound> {
-        Self::select_inbounds(conn, Some(id))?.pop()
+    fn require_inbound_tx(tx: &mut SqlTx<'_>, id: i64) -> Result<Inbound> {
+        Self::select_inbounds_tx(tx, Some(id))?
+            .pop()
             .ok_or_else(|| anyhow!("Inbound #{id} not found"))
     }
 
-    fn select_inbounds(conn: &Connection, id: Option<i64>) -> Result<Vec<Inbound>> {
-        let (inbound_filter, client_filter) = if id.is_some() {
-            ("WHERE id = ?1", "WHERE inbound_id = ?1")
-        } else {
-            ("", "")
-        };
-        let mut inbounds: Vec<Inbound> = conn
-            .prepare_cached(&format!(
-                "SELECT id, tag, remark, enable, listen, port, protocol, protocol_settings,
-                    stream_settings, up_bytes, down_bytes, total_quota_bytes, expiry_time,
-                    auto_reset_day, last_reset_month, created_at, updated_at
-             FROM inbounds {inbound_filter} ORDER BY id ASC"
-            ))?
-            .query_map(rusqlite::params_from_iter(id), |r| {
-                let ps_str: String = r.get(7)?;
-                let ss_str: String = r.get(8)?;
-                Ok(Inbound {
-                    id: r.get(0)?,
-                    tag: r.get(1)?,
-                    remark: r.get(2)?,
-                    enable: r.get::<_, i64>(3)? != 0,
-                    listen: r.get(4)?,
-                    port: r.get::<_, u16>(5)?,
-                    protocol: r.get(6)?,
-                    protocol_settings: serde_json::from_str(&ps_str).unwrap_or_default(),
-                    stream_settings: serde_json::from_str(&ss_str).unwrap_or_default(),
-                    up_bytes: r.get(9)?,
-                    down_bytes: r.get(10)?,
-                    total_quota_bytes: r.get(11)?,
-                    expiry_time: r.get(12)?,
-                    auto_reset_day: r.get(13)?,
-                    last_reset_month: r.get(14)?,
-                    created_at: r.get(15)?,
-                    updated_at: r.get(16)?,
-                    clients: Vec::new(),
-                })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+    fn select_inbounds_tx(tx: &mut SqlTx<'_>, id: Option<i64>) -> Result<Vec<Inbound>> {
+        let (inbound_filter, client_filter, params_vec): (&str, &str, Vec<SqlVal>) =
+            if let Some(i) = id {
+                ("WHERE id = ?1", "WHERE inbound_id = ?1", vec![SqlVal::Int(i)])
+            } else {
+                ("", "", Vec::new())
+            };
 
-        let clients: Vec<ClientRecord> = conn
-            .prepare_cached(&format!(
+        let ib_rows = tx.query_all(
+            &format!(
+                "SELECT id, tag, remark, enable, listen, port, protocol, protocol_settings,
+                        stream_settings, up_bytes, down_bytes, total_quota_bytes, expiry_time,
+                        auto_reset_day, last_reset_month, created_at, updated_at
+                 FROM inbounds {inbound_filter} ORDER BY id ASC"
+            ),
+            &params_vec,
+        )?;
+
+        let mut inbounds = Vec::with_capacity(ib_rows.len());
+        for r in ib_rows {
+            let ps_str = r.get_string(7)?;
+            let ss_str = r.get_string(8)?;
+            inbounds.push(Inbound {
+                id: r.get_i64(0)?,
+                tag: r.get_string(1)?,
+                remark: r.get_string(2)?,
+                enable: r.get_bool(3)?,
+                listen: r.get_string(4)?,
+                port: r.get_u16(5)?,
+                protocol: r.get_string(6)?,
+                protocol_settings: serde_json::from_str(&ps_str).unwrap_or_default(),
+                stream_settings: serde_json::from_str(&ss_str).unwrap_or_default(),
+                up_bytes: r.get_i64(9)?,
+                down_bytes: r.get_i64(10)?,
+                total_quota_bytes: r.get_i64(11)?,
+                expiry_time: r.get_i64(12)?,
+                auto_reset_day: r.get_i64(13)?,
+                last_reset_month: r.get_string(14)?,
+                created_at: r.get_i64(15)?,
+                updated_at: r.get_i64(16)?,
+                clients: Vec::new(),
+            });
+        }
+
+        let client_rows = tx.query_all(
+            &format!(
                 "SELECT id, inbound_id, name, enable, uuid, password, username, flow, sub_id,
-                    up_bytes, down_bytes, total_quota_bytes, expiry_time, comment, created_at,
-                    wg_private_key, wg_public_key, wg_preshared_key, wg_allowed_ips, wg_keepalive
-             FROM clients {client_filter} ORDER BY id ASC"
-            ))?
-            .query_map(rusqlite::params_from_iter(id), |r| {
-                Ok(ClientRecord {
-                    id: r.get(0)?,
-                    inbound_id: r.get(1)?,
-                    name: r.get(2)?,
-                    enable: r.get::<_, i64>(3)? != 0,
-                    uuid: r.get(4)?,
-                    password: r.get(5)?,
-                    username: r.get(6)?,
-                    flow: r.get(7)?,
-                    sub_id: r.get(8)?,
-                    up_bytes: r.get(9)?,
-                    down_bytes: r.get(10)?,
-                    total_quota_bytes: r.get(11)?,
-                    expiry_time: r.get(12)?,
-                    comment: r.get(13)?,
-                    created_at: r.get(14)?,
-                    wg_private_key: r.get(15)?,
-                    wg_public_key: r.get(16)?,
-                    wg_preshared_key: r.get(17)?,
-                    wg_allowed_ips: r.get(18)?,
-                    wg_keepalive: r.get::<_, u16>(19).unwrap_or(25),
-                })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+                        up_bytes, down_bytes, total_quota_bytes, expiry_time, comment, created_at,
+                        wg_private_key, wg_public_key, wg_preshared_key, wg_allowed_ips, wg_keepalive
+                 FROM clients {client_filter} ORDER BY id ASC"
+            ),
+            &params_vec,
+        )?;
 
         let mut by_inbound: HashMap<i64, Vec<ClientRecord>> = HashMap::new();
-        for c in clients {
+        for r in client_rows {
+            let c = ClientRecord {
+                id: r.get_i64(0)?,
+                inbound_id: r.get_i64(1)?,
+                name: r.get_string(2)?,
+                enable: r.get_bool(3)?,
+                uuid: r.get_string(4)?,
+                password: r.get_string(5)?,
+                username: r.get_string(6)?,
+                flow: r.get_string(7)?,
+                sub_id: r.get_string(8)?,
+                up_bytes: r.get_i64(9)?,
+                down_bytes: r.get_i64(10)?,
+                total_quota_bytes: r.get_i64(11)?,
+                expiry_time: r.get_i64(12)?,
+                comment: r.get_string(13)?,
+                created_at: r.get_i64(14)?,
+                wg_private_key: r.get_string(15)?,
+                wg_public_key: r.get_string(16)?,
+                wg_preshared_key: r.get_string(17)?,
+                wg_allowed_ips: r.get_string(18)?,
+                wg_keepalive: r.get_u16(19).unwrap_or(25),
+            };
             by_inbound.entry(c.inbound_id).or_default().push(c);
         }
+
         for ib in &mut inbounds {
             let is_single = !ib.supports_multi_user();
             let mut list = by_inbound.remove(&ib.id).unwrap_or_default();
@@ -852,23 +1732,20 @@ impl Database {
         Ok(inbounds)
     }
 
-    fn ensure_subscription_for_sub_id(conn: &Connection, sub_id: &str) -> Result<()> {
+    fn ensure_subscription_for_sub_id_tx(tx: &mut SqlTx<'_>, sub_id: &str) -> Result<()> {
         let sub_id = sub_id.trim();
         if sub_id.is_empty() {
             return Ok(());
         }
-        let exists: Option<i64> = conn
-            .query_row(
-                "SELECT id FROM subscriptions WHERE sub_id = ?1",
-                params![sub_id],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let exists = tx.query_opt(
+            "SELECT id FROM subscriptions WHERE sub_id = ?1",
+            sql_params![sub_id],
+        )?;
         if exists.is_none() {
             let now = Utc::now().timestamp_millis();
-            conn.execute(
+            tx.execute(
                 "INSERT INTO subscriptions (sub_id, token, name, enable, created_at) VALUES (?1, ?2, ?3, 1, ?4)",
-                params![sub_id, generate_random_alnum(22), sub_id, now],
+                sql_params![sub_id, generate_random_alnum(22), sub_id, now],
             )?;
         }
         Ok(())
@@ -912,7 +1789,8 @@ impl Database {
                 c.wg_preshared_key = psk;
             }
         } else if !c.wg_private_key.trim().is_empty() && c.wg_public_key.trim().is_empty() {
-            c.wg_public_key = crate::crypto_util::derive_wireguard_public_key(&c.wg_private_key)?;
+            c.wg_public_key =
+                crate::crypto_util::derive_wireguard_public_key(&c.wg_private_key)?;
         }
         if c.wg_allowed_ips.trim().is_empty() {
             c.wg_allowed_ips = next_wg_peer_ips(ib, existing_peers)?;
@@ -920,8 +1798,8 @@ impl Database {
         Ok(())
     }
 
-    fn check_port_conflict(
-        conn: &Connection,
+    fn check_port_conflict_tx(
+        tx: &mut SqlTx<'_>,
         exclude_id: Option<i64>,
         ib: &Inbound,
     ) -> Result<()> {
@@ -937,27 +1815,39 @@ impl Database {
         let is_udp = ib.is_udp_transport();
         let can_sni_share = ib.can_share_sni_port();
         let my_sni = ib.sni_mux_key();
-        let mut ranges = crate::yaml_gen::parse_port_ranges(port, &ib.protocol_settings.port_range)?;
-        if ranges.is_empty() { ranges.push((port, port)); }
+        let mut ranges =
+            crate::yaml_gen::parse_port_ranges(port, &ib.protocol_settings.port_range)?;
+        if ranges.is_empty() {
+            ranges.push((port, port));
+        }
         let low = ranges.iter().map(|r| r.0).min().unwrap();
         let high = ranges.iter().map(|r| r.1).max().unwrap();
-        let mut stmt = conn.prepare_cached(&format!(
-            "SELECT id, remark, listen, protocol, protocol_settings, stream_settings, port
-             FROM inbounds WHERE port BETWEEN ?1 AND ?2 OR id IN (SELECT id FROM inbounds WHERE {HAS_PORT_RANGE})"
-        ))?;
-        let rows = stmt.query_map(params![low, high], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, u16>(6)?,
-            ))
-        })?;
-        for row in rows {
-            let (other_id, remark, other_listen_raw, other_proto, ps_json, ss_json, other_port) = row?;
+
+        let range_pred = match tx.kind() {
+            DbKind::Sqlite => HAS_PORT_RANGE_SQLITE,
+            DbKind::Postgres => HAS_PORT_RANGE_PG,
+        };
+        let rows = tx.query_all(
+            &format!(
+                "SELECT id, remark, listen, protocol, protocol_settings, stream_settings, port
+                 FROM inbounds
+                 WHERE port BETWEEN ?1 AND ?2
+                 UNION
+                 SELECT id, remark, listen, protocol, protocol_settings, stream_settings, port
+                 FROM inbounds
+                 WHERE {range_pred}"
+            ),
+            sql_params![low, high],
+        )?;
+        for r in rows {
+            let other_id = r.get_i64(0)?;
+            let remark = r.get_string(1)?;
+            let other_listen_raw = r.get_string(2)?;
+            let other_proto = r.get_string(3)?;
+            let ps_json = r.get_string(4)?;
+            let ss_json = r.get_string(5)?;
+            let other_port = r.get_u16(6)?;
+
             if exclude_id == Some(other_id) {
                 continue;
             }
@@ -1038,60 +1928,62 @@ impl Database {
         let now = created.timestamp_millis();
         ib.protocol = ib.protocol.trim().to_lowercase();
         Self::normalize_wireguard_inbound(&mut ib)?;
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::check_port_conflict(&tx, None, &ib)?;
-        let temp_tag = format!("inbound-tmp-{}", generate_random_alnum(8));
-        let ps_json = serde_json::to_string(&ib.protocol_settings)?;
-        let ss_json = serde_json::to_string(&ib.stream_settings)?;
 
-        tx.execute(
-            "INSERT INTO inbounds (
-                tag, remark, enable, listen, port, protocol, protocol_settings, stream_settings,
-                up_bytes, down_bytes, total_quota_bytes, expiry_time, auto_reset_day,
-                last_reset_month, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0, ?9, ?10, ?11, ?12, ?13, ?13)",
-            params![
-                temp_tag,
-                ib.remark.trim(),
-                if ib.enable { 1 } else { 0 },
-                if ib.listen.trim().is_empty() {
-                    "0.0.0.0"
-                } else {
-                    ib.listen.trim()
-                },
-                ib.port,
-                ib.protocol.as_str(),
-                ps_json,
-                ss_json,
-                ib.total_quota_bytes.max(0),
-                ib.expiry_time.max(0),
-                ib.auto_reset_day.clamp(0, 31),
-                reset_cycle(created.date_naive(), ib.auto_reset_day),
-                now
-            ],
-        )?;
-        let inbound_id = tx.last_insert_rowid();
-        let final_tag = format!("inbound-{inbound_id}");
-        tx.execute(
-            "UPDATE inbounds SET tag = ?1 WHERE id = ?2",
-            params![final_tag, inbound_id],
-        )?;
+        self.backend.transaction(move |tx| {
+            Self::check_port_conflict_tx(tx, None, &ib)?;
+            let temp_tag = format!("inbound-tmp-{}", generate_random_alnum(8));
+            let ps_json = serde_json::to_string(&ib.protocol_settings)?;
+            let ss_json = serde_json::to_string(&ib.stream_settings)?;
+            let listen = if ib.listen.trim().is_empty() {
+                "0.0.0.0"
+            } else {
+                ib.listen.trim()
+            };
 
-        // Ensure at least 1 client exists in `clients` table (except portforward); for single-user protocols cap at 1.
-        if ib.clients.is_empty() && ib.protocol != "portforward" {
-            ib.clients.push(default_client_for_inbound(&ib, 1));
-        } else if !ib.supports_multi_user() && ib.clients.len() > 1 {
-            ib.clients.truncate(1);
-        }
+            let inbound_id = tx
+                .query_one(
+                    "INSERT INTO inbounds (
+                        tag, remark, enable, listen, port, protocol, protocol_settings, stream_settings,
+                        up_bytes, down_bytes, total_quota_bytes, expiry_time, auto_reset_day,
+                        last_reset_month, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0, ?9, ?10, ?11, ?12, ?13, ?13)
+                     RETURNING id",
+                    sql_params![
+                        temp_tag,
+                        ib.remark.trim(),
+                        ib.enable,
+                        listen,
+                        ib.port,
+                        ib.protocol.as_str(),
+                        ps_json,
+                        ss_json,
+                        ib.total_quota_bytes.max(0),
+                        ib.expiry_time.max(0),
+                        ib.auto_reset_day.clamp(0, 31),
+                        reset_cycle(created.date_naive(), ib.auto_reset_day),
+                        now
+                    ],
+                )?
+                .get_i64(0)?;
+            let final_tag = format!("inbound-{inbound_id}");
+            tx.execute(
+                "UPDATE inbounds SET tag = ?1 WHERE id = ?2",
+                sql_params![final_tag, inbound_id],
+            )?;
 
-        for c in &mut ib.clients {
-            c.id = 0;
-        }
-        Self::replace_inbound_clients(&tx, inbound_id, &mut ib, false, now)?;
-        let created = Self::require_inbound(&tx, inbound_id)?;
-        tx.commit()?;
-        Ok(created)
+            // Ensure at least 1 client exists in `clients` table (except portforward); for single-user protocols cap at 1.
+            if ib.clients.is_empty() && ib.protocol != "portforward" {
+                ib.clients.push(default_client_for_inbound(&ib, 1));
+            } else if !ib.supports_multi_user() && ib.clients.len() > 1 {
+                ib.clients.truncate(1);
+            }
+
+            for c in &mut ib.clients {
+                c.id = 0;
+            }
+            Self::replace_inbound_clients_tx(tx, inbound_id, &mut ib, false, now)?;
+            Self::require_inbound_tx(tx, inbound_id)
+        })
     }
 
     pub fn update_inbound(&self, id: i64, ib: Inbound) -> Result<Inbound> {
@@ -1107,67 +1999,99 @@ impl Database {
         let now = updated.timestamp_millis();
         ib.protocol = ib.protocol.trim().to_lowercase();
         Self::normalize_wireguard_inbound(&mut ib)?;
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::check_port_conflict(&tx, Some(id), &ib)?;
-        let tag = if restoring { ib.tag.clone() } else { format!("inbound-{id}") };
-        let ps_json = serde_json::to_string(&ib.protocol_settings)?;
-        let ss_json = serde_json::to_string(&ib.stream_settings)?;
 
-        let affected = tx.execute(
-            "UPDATE inbounds SET
-                tag = ?1, remark = ?2, enable = ?3, listen = ?4, port = ?5, protocol = ?6,
-                protocol_settings = ?7, stream_settings = ?8, total_quota_bytes = ?9,
-                expiry_time = ?10, auto_reset_day = ?11, updated_at = ?12,
-                last_reset_month = CASE WHEN ?14 OR auto_reset_day != ?11 THEN ?15 ELSE last_reset_month END
-             WHERE id = ?13",
-            params![
-                tag,
-                ib.remark.trim(),
-                if ib.enable { 1 } else { 0 },
-                if ib.listen.trim().is_empty() {
-                    "0.0.0.0"
-                } else {
-                    ib.listen.trim()
-                },
-                ib.port,
-                ib.protocol.as_str(),
-                ps_json,
-                ss_json,
-                ib.total_quota_bytes.max(0),
-                ib.expiry_time.max(0),
-                ib.auto_reset_day.clamp(0, 31),
-                if restoring { ib.updated_at } else { now },
-                id,
-                restoring,
-                if restoring { ib.last_reset_month.clone() } else { reset_cycle(updated.date_naive(), ib.auto_reset_day) }
-            ],
-        )?;
-        if affected == 0 {
-            return Err(anyhow!("Inbound #{id} not found"));
-        }
+        self.backend.transaction(move |tx| {
+            Self::check_port_conflict_tx(tx, Some(id), &ib)?;
+            let tag = if restoring {
+                ib.tag.clone()
+            } else {
+                format!("inbound-{id}")
+            };
+            let ps_json = serde_json::to_string(&ib.protocol_settings)?;
+            let ss_json = serde_json::to_string(&ib.stream_settings)?;
+            let listen = if ib.listen.trim().is_empty() {
+                "0.0.0.0"
+            } else {
+                ib.listen.trim()
+            };
+            let reset_month = if restoring {
+                ib.last_reset_month.clone()
+            } else {
+                reset_cycle(updated.date_naive(), ib.auto_reset_day)
+            };
 
-        if restoring || !ib.clients.is_empty() {
-            if !ib.supports_multi_user() {
-                ib.clients.truncate(1);
+            let affected = tx.execute(
+                "UPDATE inbounds SET
+                    tag = ?1, remark = ?2, enable = ?3, listen = ?4, port = ?5, protocol = ?6,
+                    protocol_settings = ?7, stream_settings = ?8, total_quota_bytes = ?9,
+                    expiry_time = ?10, auto_reset_day = ?11, updated_at = ?12,
+                    last_reset_month = CASE WHEN ?14 <> 0 OR auto_reset_day <> ?11 THEN ?15 ELSE last_reset_month END
+                 WHERE id = ?13",
+                sql_params![
+                    tag,
+                    ib.remark.trim(),
+                    ib.enable,
+                    listen,
+                    ib.port,
+                    ib.protocol.as_str(),
+                    ps_json,
+                    ss_json,
+                    ib.total_quota_bytes.max(0),
+                    ib.expiry_time.max(0),
+                    ib.auto_reset_day.clamp(0, 31),
+                    if restoring { ib.updated_at } else { now },
+                    id,
+                    restoring,
+                    reset_month
+                ],
+            )?;
+            if affected == 0 {
+                return Err(anyhow!("Inbound #{id} not found"));
             }
-            Self::replace_inbound_clients(&tx, id, &mut ib, restoring, now)?;
-        }
-        let updated = Self::require_inbound(&tx, id)?;
-        tx.commit()?;
-        Ok(updated)
+
+            if restoring || !ib.clients.is_empty() {
+                if !ib.supports_multi_user() {
+                    ib.clients.truncate(1);
+                }
+                Self::replace_inbound_clients_tx(tx, id, &mut ib, restoring, now)?;
+            }
+            Self::require_inbound_tx(tx, id)
+        })
     }
 
-    fn replace_inbound_clients(conn: &Connection, id: i64, ib: &mut Inbound, restoring: bool, now: i64) -> Result<()> {
-        let mut remaining: HashSet<i64> = conn.prepare_cached("SELECT id FROM clients WHERE inbound_id = ?1")?
-            .query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    fn replace_inbound_clients_tx(
+        tx: &mut SqlTx<'_>,
+        id: i64,
+        ib: &mut Inbound,
+        restoring: bool,
+        now: i64,
+    ) -> Result<()> {
+        let mut remaining: HashSet<i64> = tx
+            .query_all("SELECT id FROM clients WHERE inbound_id = ?1", sql_params![id])?
+            .into_iter()
+            .map(|r| r.get_i64(0))
+            .collect::<Result<_>>()?;
         // Reserve explicit peer addresses before assigning addresses to new peers.
         let clients = std::mem::take(&mut ib.clients);
-        let mut peers: Vec<_> = clients.iter().filter(|c| !c.wg_allowed_ips.trim().is_empty()).cloned().collect();
+        let mut peers: Vec<_> = clients
+            .iter()
+            .filter(|c| !c.wg_allowed_ips.trim().is_empty())
+            .cloned()
+            .collect();
+        let mut inserted_explicit_id = false;
         for mut c in clients {
             if c.id > 0 {
                 let owned = remaining.remove(&c.id);
-                anyhow::ensure!(owned || restoring, "Client #{} is stale or does not belong to this inbound", c.id);
+                anyhow::ensure!(
+                    owned || restoring,
+                    "Client #{} is stale or does not belong to this inbound",
+                    c.id
+                );
+                // Only advance the PG sequence when explicitly restoring a previously deleted ID,
+                // never on ordinary edits of existing clients.
+                if restoring && !owned {
+                    inserted_explicit_id = true;
+                }
             }
             let needs_address = ib.protocol == "wireguard" && c.wg_allowed_ips.trim().is_empty();
             Self::normalize_wireguard_client(ib, &mut c, &peers)?;
@@ -1182,124 +2106,192 @@ impl Database {
                 c.up_bytes = 0;
                 c.down_bytes = 0;
             }
-            let created_at = if restoring && c.created_at > 0 { c.created_at } else { now };
-            Self::write_client(conn, id, &c, created_at)?;
+            let created_at = if restoring && c.created_at > 0 {
+                c.created_at
+            } else {
+                now
+            };
+            Self::write_client_tx(tx, id, &c, created_at)?;
             if needs_address {
                 peers.push(c);
             }
         }
+        if inserted_explicit_id {
+            Self::sync_pg_sequence_monotonic(tx, "clients")?;
+        }
         for old_id in remaining {
-            conn.execute("DELETE FROM clients WHERE id = ?1", [old_id])?;
+            tx.execute("DELETE FROM clients WHERE id = ?1", sql_params![old_id])?;
         }
         Ok(())
     }
 
-    fn write_client(conn: &Connection, inbound_id: i64, c: &ClientRecord, created_at: i64) -> Result<()> {
+    fn write_client_tx(
+        tx: &mut SqlTx<'_>,
+        inbound_id: i64,
+        c: &ClientRecord,
+        created_at: i64,
+    ) -> Result<()> {
         let sub_id = c.sub_id.trim();
         let sub_id = if sub_id.is_empty() { "default" } else { sub_id };
-        Self::ensure_subscription_for_sub_id(conn, sub_id)?;
-        let affected = conn.prepare_cached(
-            "INSERT INTO clients (id, inbound_id, name, enable, uuid, password, username, flow, sub_id,
-                 up_bytes, down_bytes, total_quota_bytes, expiry_time, comment, created_at,
-                 wg_private_key, wg_public_key, wg_preshared_key, wg_allowed_ips, wg_keepalive)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
-             ON CONFLICT(id) DO UPDATE SET name=excluded.name, enable=excluded.enable,
-                 uuid=excluded.uuid, password=excluded.password, username=excluded.username,
-                 flow=excluded.flow, sub_id=excluded.sub_id, total_quota_bytes=excluded.total_quota_bytes,
-                 expiry_time=excluded.expiry_time, comment=excluded.comment,
-                 wg_private_key=excluded.wg_private_key, wg_public_key=excluded.wg_public_key,
-                 wg_preshared_key=excluded.wg_preshared_key, wg_allowed_ips=excluded.wg_allowed_ips,
-                 wg_keepalive=excluded.wg_keepalive
-             WHERE clients.inbound_id = excluded.inbound_id"
-        )?.execute(params![
-            (c.id > 0).then_some(c.id), inbound_id, c.name.trim(), c.enable, c.uuid.trim(),
-            c.password.trim(), c.username.trim(), c.flow.trim(), sub_id, c.up_bytes, c.down_bytes,
-            c.total_quota_bytes.max(0), c.expiry_time.max(0), c.comment.trim(), created_at,
-            c.wg_private_key.trim(), c.wg_public_key.trim(), c.wg_preshared_key.trim(),
-            c.wg_allowed_ips.trim(), c.wg_keepalive,
-        ])?;
+        Self::ensure_subscription_for_sub_id_tx(tx, sub_id)?;
+
+        let affected = if c.id > 0 {
+            tx.execute(
+                "INSERT INTO clients (id, inbound_id, name, enable, uuid, password, username, flow, sub_id,
+                     up_bytes, down_bytes, total_quota_bytes, expiry_time, comment, created_at,
+                     wg_private_key, wg_public_key, wg_preshared_key, wg_allowed_ips, wg_keepalive)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
+                 ON CONFLICT(id) DO UPDATE SET name=excluded.name, enable=excluded.enable,
+                     uuid=excluded.uuid, password=excluded.password, username=excluded.username,
+                     flow=excluded.flow, sub_id=excluded.sub_id, total_quota_bytes=excluded.total_quota_bytes,
+                     expiry_time=excluded.expiry_time, comment=excluded.comment,
+                     wg_private_key=excluded.wg_private_key, wg_public_key=excluded.wg_public_key,
+                     wg_preshared_key=excluded.wg_preshared_key, wg_allowed_ips=excluded.wg_allowed_ips,
+                     wg_keepalive=excluded.wg_keepalive
+                 WHERE clients.inbound_id = excluded.inbound_id",
+                sql_params![
+                    c.id,
+                    inbound_id,
+                    c.name.trim(),
+                    c.enable,
+                    c.uuid.trim(),
+                    c.password.trim(),
+                    c.username.trim(),
+                    c.flow.trim(),
+                    sub_id,
+                    c.up_bytes,
+                    c.down_bytes,
+                    c.total_quota_bytes.max(0),
+                    c.expiry_time.max(0),
+                    c.comment.trim(),
+                    created_at,
+                    c.wg_private_key.trim(),
+                    c.wg_public_key.trim(),
+                    c.wg_preshared_key.trim(),
+                    c.wg_allowed_ips.trim(),
+                    c.wg_keepalive,
+                ],
+            )?
+        } else {
+            tx.execute(
+                "INSERT INTO clients (inbound_id, name, enable, uuid, password, username, flow, sub_id,
+                     up_bytes, down_bytes, total_quota_bytes, expiry_time, comment, created_at,
+                     wg_private_key, wg_public_key, wg_preshared_key, wg_allowed_ips, wg_keepalive)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+                sql_params![
+                    inbound_id,
+                    c.name.trim(),
+                    c.enable,
+                    c.uuid.trim(),
+                    c.password.trim(),
+                    c.username.trim(),
+                    c.flow.trim(),
+                    sub_id,
+                    c.up_bytes,
+                    c.down_bytes,
+                    c.total_quota_bytes.max(0),
+                    c.expiry_time.max(0),
+                    c.comment.trim(),
+                    created_at,
+                    c.wg_private_key.trim(),
+                    c.wg_public_key.trim(),
+                    c.wg_preshared_key.trim(),
+                    c.wg_allowed_ips.trim(),
+                    c.wg_keepalive,
+                ],
+            )?
+        };
         anyhow::ensure!(affected == 1, "Client belongs to a different inbound");
         Ok(())
     }
 
     pub fn set_inbound_enable(&self, id: i64, enable: bool) -> Result<()> {
-        let conn = self.conn.lock();
         let now = Utc::now().timestamp_millis();
-        conn.execute(
+        self.backend.execute(
             "UPDATE inbounds SET enable = ?1, updated_at = ?2 WHERE id = ?3",
-            params![if enable { 1 } else { 0 }, now, id],
+            sql_params![enable, now, id],
         )?;
         Ok(())
     }
 
     pub fn delete_inbound(&self, id: i64) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute("DELETE FROM inbounds WHERE id = ?1", params![id])?;
+        self.backend
+            .execute("DELETE FROM inbounds WHERE id = ?1", sql_params![id])?;
         Ok(())
     }
 
-    /// Keep the exact SQLite rows until Shoes has accepted the deletion.
+    /// Keep the exact rows until Shoes has accepted the deletion.
     pub fn delete_config_rows(&self, table: ConfigTable, ids: &[i64]) -> Result<ConfigDeletion> {
-        let tables: &[(&str, &str)] = match table {
+        let tables: &'static [(&'static str, &'static str)] = match table {
             ConfigTable::Inbounds => &[("clients", "inbound_id"), ("inbounds", "id")],
             ConfigTable::OutboundGroups => &[("outbound_groups", "id")],
             ConfigTable::RoutingRules => &[("routing_rules", "id")],
             ConfigTable::DnsGroups => &[("dns_groups", "id")],
             ConfigTable::RuleSourceGroups => &[("rule_source_groups", "id")],
         };
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut deleted = ConfigDeletion { tables: Vec::new(), affected: 0 };
-        for &(table, key) in tables {
-            let mut stmt = tx.prepare_cached(&format!("DELETE FROM {table} WHERE {key} = ?1 RETURNING *"))?;
-            let columns = stmt.column_count();
-            let mut rows = Vec::new();
-            for id in ids {
-                let mut result = stmt.query([id])?;
-                while let Some(row) = result.next()? {
-                    rows.push((0..columns).map(|col| row.get(col)).collect::<rusqlite::Result<Vec<_>>>()?);
+        let ids_vec = ids.to_vec();
+        self.backend.transaction(move |tx| {
+            let mut deleted = ConfigDeletion {
+                tables: Vec::new(),
+                affected: 0,
+            };
+            for &(table, key) in tables {
+                let sql = format!("DELETE FROM {table} WHERE {key} = ?1 RETURNING *");
+                let mut rows = Vec::new();
+                for &id in &ids_vec {
+                    let returned = tx.query_all(&sql, sql_params![id])?;
+                    for r in returned {
+                        rows.push(r.into_values());
+                    }
                 }
+                deleted.affected = rows.len();
+                deleted.tables.push(DeletedRows { table, rows });
             }
-            deleted.affected = rows.len();
-            deleted.tables.push(DeletedRows { table, rows });
-        }
-        tx.commit()?;
-        Ok(deleted)
+            Ok(deleted)
+        })
     }
 
     pub fn undo_config_deletion(&self, deleted: ConfigDeletion) -> Result<()> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        // Restore parent rows before rows that reference them.
-        for DeletedRows { table, rows } in deleted.tables.into_iter().rev() {
-            if let Some(first) = rows.first() {
-                let params = vec!["?"; first.len()].join(", ");
-                let mut insert = tx.prepare(&format!("INSERT INTO {table} VALUES ({params})"))?;
-                for row in rows {
-                    insert.execute(rusqlite::params_from_iter(row))?;
+        self.backend.transaction(move |tx| {
+            // Restore parent rows before rows that reference them.
+            for DeletedRows { table, rows } in deleted.tables.into_iter().rev() {
+                if let Some(first) = rows.first() {
+                    let params = (1..=first.len())
+                        .map(|i| format!("?{i}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let sql = format!("INSERT INTO {table} VALUES ({params})");
+                    for row in rows {
+                        tx.execute(&sql, &row)?;
+                    }
+                    Self::sync_pg_sequence_monotonic(tx, table)?;
                 }
             }
-        }
-        tx.commit()?;
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn batch_set_inbounds_enable(&self, ids: &[i64], enable: bool) -> Result<usize> {
         if ids.is_empty() {
             return Ok(0);
         }
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        let now = Utc::now().timestamp_millis();
-        let mut affected = 0usize;
-        for &id in ids {
-            affected += tx.execute(
-                "UPDATE inbounds SET enable = ?1, updated_at = ?2 WHERE id = ?3",
-                params![if enable { 1 } else { 0 }, now, id],
-            )?;
-        }
-        tx.commit()?;
-        Ok(affected)
+        let ids_vec = ids.to_vec();
+        self.backend.transaction(move |tx| {
+            let now = Utc::now().timestamp_millis();
+            let mut affected = 0usize;
+            for chunk in ids_vec.chunks(BATCH_ID_CHUNK) {
+                let in_clause = build_in_placeholders(3, chunk.len());
+                let sql = format!(
+                    "UPDATE inbounds SET enable = ?1, updated_at = ?2 WHERE id IN ({in_clause})"
+                );
+                let mut params = Vec::with_capacity(2 + chunk.len());
+                params.push(SqlVal::from(enable));
+                params.push(SqlVal::from(now));
+                params.extend(chunk.iter().copied().map(SqlVal::Int));
+                affected += tx.execute(&sql, &params)?;
+            }
+            Ok(affected)
+        })
     }
 
     pub fn batch_extend_inbounds_expiry(
@@ -1313,197 +2305,229 @@ impl Database {
         if ids.is_empty() {
             return Ok(0);
         }
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        let now = Utc::now().timestamp_millis();
-        let mut affected = 0usize;
+        let ids_vec = ids.to_vec();
+        self.backend.transaction(move |tx| {
+            let now = Utc::now().timestamp_millis();
+            let mut affected = 0usize;
 
-        for &id in ids {
-            let cur: Option<(i64, i64)> = tx
-                .query_row(
+            for id in ids_vec {
+                let cur = tx.query_opt(
                     "SELECT expiry_time, enable FROM inbounds WHERE id = ?1",
-                    params![id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let Some((cur_exp, cur_en)) = cur else {
-                continue;
-            };
-            let new_exp = if let Some(exact) = set_expiry_time {
-                exact.max(0)
-            } else if let Some(days) = extend_days {
-                if days <= 0 {
-                    return Err(anyhow!("extend_days must be greater than 0"));
-                }
-                let base = if cur_exp > now { cur_exp } else { now };
-                base.saturating_add(days.saturating_mul(86_400_000))
-            } else {
-                return Err(anyhow!("Either extend_days or set_expiry_time is required"));
-            };
+                    sql_params![id],
+                )?;
+                let Some(row) = cur else {
+                    continue;
+                };
+                let cur_exp = row.get_i64(0)?;
+                let cur_en = row.get_i64(1)?;
 
-            let should_enable = if re_enable_expired
-                && cur_en == 0
-                && cur_exp > 0
-                && cur_exp <= now
-                && (new_exp == 0 || new_exp > now)
-            {
-                1
-            } else {
-                cur_en
-            };
-
-            affected += tx.execute(
-                "UPDATE inbounds SET expiry_time = ?1, enable = ?2, updated_at = ?3 WHERE id = ?4",
-                params![new_exp, should_enable, now, id],
-            )?;
-
-            if apply_to_clients {
-                if let Some(exact) = set_expiry_time {
-                    tx.execute(
-                        "UPDATE clients SET expiry_time = ?1 WHERE inbound_id = ?2",
-                        params![exact.max(0), id],
-                    )?;
+                let new_exp = if let Some(exact) = set_expiry_time {
+                    exact.max(0)
                 } else if let Some(days) = extend_days {
-                    let delta = days.saturating_mul(86_400_000);
-                    tx.execute(
-                        "UPDATE clients
-                         SET expiry_time = MIN(MAX(expiry_time, ?1), 9223372036854775807 - ?2) + ?2
-                         WHERE inbound_id = ?3",
-                        params![now, delta, id],
-                    )?;
+                    if days <= 0 {
+                        return Err(anyhow!("extend_days must be greater than 0"));
+                    }
+                    let base = if cur_exp > now { cur_exp } else { now };
+                    base.saturating_add(days.saturating_mul(86_400_000))
+                } else {
+                    return Err(anyhow!("Either extend_days or set_expiry_time is required"));
+                };
+
+                let should_enable = if re_enable_expired
+                    && cur_en == 0
+                    && cur_exp > 0
+                    && cur_exp <= now
+                    && (new_exp == 0 || new_exp > now)
+                {
+                    1i64
+                } else {
+                    cur_en
+                };
+
+                affected += tx.execute(
+                    "UPDATE inbounds SET expiry_time = ?1, enable = ?2, updated_at = ?3 WHERE id = ?4",
+                    sql_params![new_exp, should_enable, now, id],
+                )?;
+
+                if apply_to_clients {
+                    if let Some(exact) = set_expiry_time {
+                        tx.execute(
+                            "UPDATE clients SET expiry_time = ?1 WHERE inbound_id = ?2",
+                            sql_params![exact.max(0), id],
+                        )?;
+                    } else if let Some(days) = extend_days {
+                        let delta = days.saturating_mul(86_400_000);
+                        let cap = i64::MAX - delta;
+                        tx.execute(
+                            "UPDATE clients
+                             SET expiry_time = (
+                                 CASE
+                                     WHEN (CASE WHEN expiry_time > ?1 THEN expiry_time ELSE ?1 END) > ?2
+                                     THEN ?2
+                                     ELSE (CASE WHEN expiry_time > ?1 THEN expiry_time ELSE ?1 END)
+                                 END
+                             ) + ?3
+                             WHERE inbound_id = ?4",
+                            sql_params![now, cap, delta, id],
+                        )?;
+                    }
                 }
             }
-        }
-        tx.commit()?;
-        Ok(affected)
+            Ok(affected)
+        })
     }
 
     pub fn batch_reset_inbounds_traffic(&self, ids: &[i64]) -> Result<usize> {
         if ids.is_empty() {
             return Ok(0);
         }
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        let now = Utc::now().timestamp_millis();
-        let mut affected = 0usize;
-        for &id in ids {
-            affected += tx.execute(
-                "UPDATE inbounds SET up_bytes = 0, down_bytes = 0, updated_at = ?1 WHERE id = ?2",
-                params![now, id],
-            )?;
-            tx.execute(
-                "UPDATE clients SET up_bytes = 0, down_bytes = 0 WHERE inbound_id = ?1",
-                params![id],
-            )?;
-        }
-        tx.commit()?;
-        Ok(affected)
+        let ids_vec = ids.to_vec();
+        self.backend.transaction(move |tx| {
+            let now = Utc::now().timestamp_millis();
+            let mut affected = 0usize;
+            for chunk in ids_vec.chunks(BATCH_ID_CHUNK) {
+                let ib_in = build_in_placeholders(2, chunk.len());
+                let ib_sql = format!(
+                    "UPDATE inbounds SET up_bytes = 0, down_bytes = 0, updated_at = ?1 WHERE id IN ({ib_in})"
+                );
+                let mut ib_params = Vec::with_capacity(1 + chunk.len());
+                ib_params.push(SqlVal::from(now));
+                ib_params.extend(chunk.iter().copied().map(SqlVal::Int));
+                affected += tx.execute(&ib_sql, &ib_params)?;
+
+                let cl_in = build_in_placeholders(1, chunk.len());
+                let cl_sql = format!(
+                    "UPDATE clients SET up_bytes = 0, down_bytes = 0 WHERE inbound_id IN ({cl_in})"
+                );
+                let cl_params: Vec<SqlVal> = chunk.iter().copied().map(SqlVal::Int).collect();
+                tx.execute(&cl_sql, &cl_params)?;
+            }
+            Ok(affected)
+        })
     }
 
     pub fn batch_delete_inbounds(&self, ids: &[i64]) -> Result<usize> {
         if ids.is_empty() {
             return Ok(0);
         }
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        let mut affected = 0usize;
-        for &id in ids {
-            affected += tx.execute("DELETE FROM inbounds WHERE id = ?1", params![id])?;
-        }
-        tx.commit()?;
-        Ok(affected)
+        let ids_vec = ids.to_vec();
+        self.backend.transaction(move |tx| {
+            let mut affected = 0usize;
+            for chunk in ids_vec.chunks(BATCH_ID_CHUNK) {
+                let in_clause = build_in_placeholders(1, chunk.len());
+                let sql = format!("DELETE FROM inbounds WHERE id IN ({in_clause})");
+                let params: Vec<SqlVal> = chunk.iter().copied().map(SqlVal::Int).collect();
+                affected += tx.execute(&sql, &params)?;
+            }
+            Ok(affected)
+        })
     }
 
     pub fn reset_inbound_traffic(&self, id: i64) -> Result<()> {
-        anyhow::ensure!(self.batch_reset_inbounds_traffic(&[id])? == 1, "Inbound #{id} not found");
+        anyhow::ensure!(
+            self.batch_reset_inbounds_traffic(&[id])? == 1,
+            "Inbound #{id} not found"
+        );
         Ok(())
     }
 
     pub fn reset_all_traffic(&self) -> Result<()> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        tx.execute("UPDATE inbounds SET up_bytes = 0, down_bytes = 0", [])?;
-        tx.execute("UPDATE clients SET up_bytes = 0, down_bytes = 0", [])?;
-        tx.commit()?;
-        Ok(())
+        self.backend.transaction(|tx| {
+            tx.execute("UPDATE inbounds SET up_bytes = 0, down_bytes = 0", sql_params![])?;
+            tx.execute("UPDATE clients SET up_bytes = 0, down_bytes = 0", sql_params![])?;
+            Ok(())
+        })
     }
 
     /// Adds a client to an inbound (for AnyTLS / NaiveProxy / WireGuard multi-user inbounds).
     pub fn add_client(&self, inbound_id: i64, mut c: ClientRecord) -> Result<Inbound> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let inbound = Self::require_inbound(&tx, inbound_id)?;
-        if !inbound.supports_multi_user() && !inbound.clients.is_empty() {
-            return Err(anyhow!(
-                "Protocol '{}' only supports 1 credential per port in shoes. Use Clone Inbound to allocate a dedicated port for a new client.",
-                inbound.protocol
-            ));
-        }
-        Self::normalize_wireguard_client(&inbound, &mut c, &inbound.clients)?;
-        c.id = 0;
-        c.up_bytes = 0;
-        c.down_bytes = 0;
-        Self::write_client(&tx, inbound_id, &c, Utc::now().timestamp_millis())?;
-        let updated = Self::require_inbound(&tx, inbound_id)?;
-        tx.commit()?;
-        Ok(updated)
+        self.backend.transaction(move |tx| {
+            let inbound = Self::require_inbound_tx(tx, inbound_id)?;
+            if !inbound.supports_multi_user() && !inbound.clients.is_empty() {
+                return Err(anyhow!(
+                    "Protocol '{}' only supports 1 credential per port in shoes. Use Clone Inbound to allocate a dedicated port for a new client.",
+                    inbound.protocol
+                ));
+            }
+            Self::normalize_wireguard_client(&inbound, &mut c, &inbound.clients)?;
+            c.id = 0;
+            c.up_bytes = 0;
+            c.down_bytes = 0;
+            Self::write_client_tx(tx, inbound_id, &c, Utc::now().timestamp_millis())?;
+            Self::require_inbound_tx(tx, inbound_id)
+        })
     }
 
-    fn client_inbound_id(conn: &Connection, client_id: i64) -> Result<i64> {
-        conn.query_row("SELECT inbound_id FROM clients WHERE id = ?1", [client_id], |r| r.get(0))
-            .optional()?.ok_or_else(|| anyhow!("Client #{client_id} not found"))
+    fn client_inbound_id_tx(tx: &mut SqlTx<'_>, client_id: i64) -> Result<i64> {
+        tx.query_opt(
+            "SELECT inbound_id FROM clients WHERE id = ?1",
+            sql_params![client_id],
+        )?
+        .ok_or_else(|| anyhow!("Client #{client_id} not found"))?
+        .get_i64(0)
     }
 
     pub fn inbound_for_client(&self, client_id: i64) -> Result<Inbound> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        let id = Self::client_inbound_id(&tx, client_id)?;
-        let ib = Self::require_inbound(&tx, id)?;
-        tx.commit()?;
-        Ok(ib)
+        self.backend.read_transaction(move |tx| {
+            let id = Self::client_inbound_id_tx(tx, client_id)?;
+            Self::require_inbound_tx(tx, id)
+        })
     }
 
     pub fn update_client(&self, client_id: i64, mut c: ClientRecord) -> Result<Inbound> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let inbound_id = Self::client_inbound_id(&tx, client_id)?;
-        let mut inbound = Self::require_inbound(&tx, inbound_id)?;
-        let pos = inbound.clients.iter().position(|client| client.id == client_id)
-            .context("Client missing from its inbound")?;
-        let existing = inbound.clients.remove(pos);
-        Self::normalize_wireguard_client(&inbound, &mut c, &inbound.clients)?;
-        c.id = client_id;
-        c.total_quota_bytes = existing.total_quota_bytes;
-        c.expiry_time = existing.expiry_time;
-        Self::write_client(&tx, inbound_id, &c, existing.created_at)?;
-        let updated = Self::require_inbound(&tx, inbound_id)?;
-        tx.commit()?;
-        Ok(updated)
+        self.backend.transaction(move |tx| {
+            let inbound_id = Self::client_inbound_id_tx(tx, client_id)?;
+            let mut inbound = Self::require_inbound_tx(tx, inbound_id)?;
+            let pos = inbound
+                .clients
+                .iter()
+                .position(|client| client.id == client_id)
+                .context("Client missing from its inbound")?;
+            let existing = inbound.clients.remove(pos);
+            Self::normalize_wireguard_client(&inbound, &mut c, &inbound.clients)?;
+            c.id = client_id;
+            c.total_quota_bytes = existing.total_quota_bytes;
+            c.expiry_time = existing.expiry_time;
+            Self::write_client_tx(tx, inbound_id, &c, existing.created_at)?;
+            Self::require_inbound_tx(tx, inbound_id)
+        })
     }
 
     pub fn delete_client(&self, client_id: i64) -> Result<Inbound> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let inbound_id = Self::client_inbound_id(&tx, client_id)?;
-        let count: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM clients WHERE inbound_id = ?1", [inbound_id], |r| r.get(0)
-        )?;
-        anyhow::ensure!(count > 1,
-            "An inbound must retain at least 1 client credential. Delete the inbound instead."
-        );
-        tx.execute("DELETE FROM clients WHERE id = ?1", [client_id])?;
-        let updated = Self::require_inbound(&tx, inbound_id)?;
-        tx.commit()?;
-        Ok(updated)
+        self.backend.transaction(move |tx| {
+            let inbound_id = Self::client_inbound_id_tx(tx, client_id)?;
+            let count = tx
+                .query_one(
+                    "SELECT COUNT(*) FROM clients WHERE inbound_id = ?1",
+                    sql_params![inbound_id],
+                )?
+                .get_i64(0)?;
+            anyhow::ensure!(
+                count > 1,
+                "An inbound must retain at least 1 client credential. Delete the inbound instead."
+            );
+            tx.execute("DELETE FROM clients WHERE id = ?1", sql_params![client_id])?;
+            Self::require_inbound_tx(tx, inbound_id)
+        })
     }
 
-    fn reserved_range_ports(conn: &Connection) -> Result<std::collections::BTreeSet<u16>> {
+    fn reserved_range_ports(&self) -> Result<std::collections::BTreeSet<u16>> {
         let mut reserved = std::collections::BTreeSet::new();
-        let mut ranges = conn.prepare_cached(&format!(
-            "SELECT port, json_extract(protocol_settings, '$.port_range') FROM inbounds WHERE {HAS_PORT_RANGE}"
-        ))?;
-        for row in ranges.query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))? {
-            let (port, raw) = row?;
+        let sql = match self.backend.kind() {
+            DbKind::Sqlite => format!(
+                "SELECT port, json_extract(protocol_settings, '$.port_range') FROM inbounds WHERE {HAS_PORT_RANGE_SQLITE}"
+            ),
+            DbKind::Postgres => format!(
+                "SELECT port, COALESCE(NULLIF(protocol_settings, '')::jsonb ->> 'port_range', '') FROM inbounds WHERE {HAS_PORT_RANGE_PG}"
+            ),
+        };
+        let rows = self.backend.query_all(&sql, sql_params![])?;
+        for r in rows {
+            let port = r.get_u16(0)?;
+            let raw = r.get_string(1)?;
+            if raw.trim().is_empty() {
+                continue;
+            }
             for (lo, hi) in crate::yaml_gen::parse_port_ranges(port, &raw).unwrap_or_default() {
                 reserved.extend(lo..=hi);
             }
@@ -1512,18 +2536,21 @@ impl Database {
     }
 
     pub fn next_available_port(&self, start_port: u16) -> Result<u16> {
-        let conn = self.conn.lock();
-        let reserved = Self::reserved_range_ports(&conn)?;
+        let reserved = self.reserved_range_ports()?;
         let mut candidates = (start_port.max(1024)..=u16::MAX).filter(|p| !reserved.contains(p));
         let exhausted = || anyhow!("No available port at or above {}", start_port.max(1024));
         let mut candidate = candidates.next().ok_or_else(exhausted)?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT DISTINCT port FROM inbounds WHERE port >= ?1 ORDER BY port"
+        let used_rows = self.backend.query_all(
+            "SELECT DISTINCT port FROM inbounds WHERE port >= ?1 ORDER BY port",
+            sql_params![candidate],
         )?;
-        for used in stmt.query_map([candidate], |r| r.get::<_, u16>(0))? {
-            match used?.cmp(&candidate) {
+        for r in used_rows {
+            let used = r.get_u16(0)?;
+            match used.cmp(&candidate) {
                 std::cmp::Ordering::Less => continue,
-                std::cmp::Ordering::Equal => candidate = candidates.next().ok_or_else(exhausted)?,
+                std::cmp::Ordering::Equal => {
+                    candidate = candidates.next().ok_or_else(exhausted)?
+                }
                 std::cmp::Ordering::Greater => break,
             }
         }
@@ -1532,18 +2559,24 @@ impl Database {
 
     /// Move every port in a hopping range by the same offset as its primary port.
     pub fn assign_inbound_port(&self, ib: &mut Inbound, start: u16, exact: bool) -> Result<()> {
-        let ranges = crate::yaml_gen::parse_port_ranges(ib.port, &ib.protocol_settings.port_range)?;
+        let ranges =
+            crate::yaml_gen::parse_port_ranges(ib.port, &ib.protocol_settings.port_range)?;
         if ranges.is_empty() {
-            ib.port = if exact { start } else { self.next_available_port(start)? };
+            ib.port = if exact {
+                start
+            } else {
+                self.next_available_port(start)?
+            };
             return Ok(());
         }
         let mut occupied = std::collections::BTreeSet::new();
         if !exact {
-            let conn = self.conn.lock();
-            occupied = Self::reserved_range_ports(&conn)?;
-            let mut stmt = conn.prepare_cached("SELECT DISTINCT port FROM inbounds")?;
-            for p in stmt.query_map([], |r| r.get::<_, u16>(0))? {
-                occupied.insert(p?);
+            occupied = self.reserved_range_ports()?;
+            let rows = self
+                .backend
+                .query_all("SELECT DISTINCT port FROM inbounds", sql_params![])?;
+            for r in rows {
+                occupied.insert(r.get_u16(0)?);
             }
         }
         let mut candidate = i32::from(if exact { start } else { start.max(1024) });
@@ -1558,11 +2591,18 @@ impl Database {
                     next = next.max(candidate + 1 - low);
                     continue;
                 }
-                anyhow::ensure!(low >= 1 && high <= i32::from(u16::MAX), "Port range cannot fit at or above the requested port");
+                anyhow::ensure!(
+                    low >= 1 && high <= i32::from(u16::MAX),
+                    "Port range cannot fit at or above the requested port"
+                );
                 if let Some(&blocked) = occupied.range(low as u16..=high as u16).next_back() {
                     next = next.max(candidate + i32::from(blocked) - low + 1);
                 }
-                parts.push(if low == high { low.to_string() } else { format!("{low}-{high}") });
+                parts.push(if low == high {
+                    low.to_string()
+                } else {
+                    format!("{low}-{high}")
+                });
             }
             if next == candidate {
                 ib.port = candidate as u16;
@@ -1575,18 +2615,31 @@ impl Database {
 
     /// Missing days remain null so a monitoring gap is distinct from an idle day.
     pub fn save_core_minute(&self, time: i64, metrics: serde_json::Value) -> Result<()> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        tx.execute("INSERT OR REPLACE INTO core_minutes VALUES (?1, ?2)", params![time, metrics.to_string()])?;
-        let cutoff = time - 86_400_000;
-        tx.execute("DELETE FROM core_minutes WHERE time <= ?1", [cutoff])?;
-        tx.execute("DELETE FROM core_events WHERE time < ?1", [cutoff])?;
-        tx.commit()?;
-        Ok(())
+        let metrics_str = metrics.to_string();
+        self.backend.transaction(move |tx| {
+            tx.execute(
+                "INSERT INTO core_minutes (time, metrics) VALUES (?1, ?2)
+                 ON CONFLICT(time) DO UPDATE SET metrics = excluded.metrics",
+                sql_params![time, metrics_str],
+            )?;
+            let cutoff = time - 86_400_000;
+            tx.execute(
+                "DELETE FROM core_minutes WHERE time <= ?1",
+                sql_params![cutoff],
+            )?;
+            tx.execute(
+                "DELETE FROM core_events WHERE time < ?1",
+                sql_params![cutoff],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn record_core_event(&self, kind: &str) {
-        if let Err(err) = self.conn.lock().execute("INSERT INTO core_events VALUES (?1, ?2)", params![Utc::now().timestamp_millis(), kind]) {
+        if let Err(err) = self.backend.execute(
+            "INSERT INTO core_events (time, kind) VALUES (?1, ?2)",
+            sql_params![Utc::now().timestamp_millis(), kind],
+        ) {
             tracing::warn!("Could not record core event: {err}");
         }
     }
@@ -1594,34 +2647,60 @@ impl Database {
     pub fn core_history(&self) -> Result<serde_json::Value> {
         let end = Utc::now().timestamp_millis() / 60_000 * 60_000;
         let start = end - 1439 * 60_000;
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT metrics FROM core_minutes WHERE time BETWEEN ?1 AND ?2 ORDER BY time")?;
-        let mut minutes = Vec::new();
-        for row in stmt.query_map([start, end], |r| r.get::<_, String>(0))? {
-            minutes.push(serde_json::from_str::<serde_json::Value>(&row?)?);
+        let minute_rows = self.backend.query_all(
+            "SELECT metrics FROM core_minutes WHERE time BETWEEN ?1 AND ?2 ORDER BY time",
+            sql_params![start, end],
+        )?;
+        let mut minutes = Vec::with_capacity(minute_rows.len());
+        for r in minute_rows {
+            minutes.push(serde_json::from_str::<serde_json::Value>(&r.get_string(0)?)?);
         }
-        let mut stmt = conn.prepare("SELECT time, kind FROM core_events WHERE time >= ?1 ORDER BY time")?;
-        let events = stmt.query_map([start], |r| Ok(serde_json::json!({"time": r.get::<_, i64>(0)?, "kind": r.get::<_, String>(1)?})))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(serde_json::json!({"start":start,"minutes":minutes,"events":events}))
+        let event_rows = self.backend.query_all(
+            "SELECT time, kind FROM core_events WHERE time >= ?1 ORDER BY time",
+            sql_params![start],
+        )?;
+        let mut events = Vec::with_capacity(event_rows.len());
+        for r in event_rows {
+            events.push(serde_json::json!({
+                "time": r.get_i64(0)?,
+                "kind": r.get_string(1)?
+            }));
+        }
+        Ok(serde_json::json!({"start": start, "minutes": minutes, "events": events}))
     }
 
     pub fn daily_traffic(&self) -> Result<Vec<serde_json::Value>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "WITH RECURSIVE days(day) AS (
-                SELECT date('now', 'localtime', '-29 days')
-                UNION ALL SELECT date(day, '+1 day') FROM days WHERE day < date('now', 'localtime')
-             )
-             SELECT days.day, up_bytes, down_bytes FROM days
-             LEFT JOIN daily_traffic USING(day) ORDER BY days.day",
+        let today = chrono::Local::now().date_naive();
+        let start = today - chrono::Duration::days(29);
+        let start_str = start.format("%Y-%m-%d").to_string();
+        let rows = self.backend.query_all(
+            "SELECT day, up_bytes, down_bytes FROM daily_traffic WHERE day >= ?1",
+            sql_params![start_str],
         )?;
-        let rows = stmt.query_map([], |r| Ok(serde_json::json!({
-            "day": r.get::<_, String>(0)?,
-            "up": r.get::<_, Option<i64>>(1)?,
-            "down": r.get::<_, Option<i64>>(2)?,
-        })))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut map: HashMap<String, (i64, i64)> = HashMap::with_capacity(rows.len());
+        for r in rows {
+            map.insert(r.get_string(0)?, (r.get_i64(1)?, r.get_i64(2)?));
+        }
+        let mut out = Vec::with_capacity(30);
+        for offset in 0..30 {
+            let day = (start + chrono::Duration::days(offset))
+                .format("%Y-%m-%d")
+                .to_string();
+            if let Some(&(up, down)) = map.get(&day) {
+                out.push(serde_json::json!({
+                    "day": day,
+                    "up": up,
+                    "down": down,
+                }));
+            } else {
+                out.push(serde_json::json!({
+                    "day": day,
+                    "up": serde_json::Value::Null,
+                    "down": serde_json::Value::Null,
+                }));
+            }
+        }
+        Ok(out)
     }
 
     /// Record the controller-wide daily delta alongside any per-inbound accounting.
@@ -1633,28 +2712,60 @@ impl Database {
         if deltas.is_empty() && daily.is_none() {
             return Ok(());
         }
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        if let Some((day, up, down)) = daily {
-            tx.execute(
-                "INSERT INTO daily_traffic VALUES (?1, ?2, ?3)
-                 ON CONFLICT(day) DO UPDATE SET up_bytes = up_bytes + excluded.up_bytes,
-                                                down_bytes = down_bytes + excluded.down_bytes",
-                params![day, up, down],
-            )?;
-        }
-        let mut update = tx.prepare_cached(
-            "UPDATE inbounds SET up_bytes = up_bytes + ?1, down_bytes = down_bytes + ?2 WHERE tag = ?3"
-        )?;
-        for (tag, (up, down)) in deltas {
-            if *up == 0 && *down == 0 {
-                continue;
+        let deltas_vec: Vec<(String, u64, u64)> = deltas
+            .iter()
+            .filter(|(_, (up, down))| *up > 0 || *down > 0)
+            .map(|(tag, (up, down))| (tag.clone(), *up, *down))
+            .collect();
+        let daily_owned = daily.map(|(d, u, dn)| (d.to_string(), u, dn));
+
+        self.backend.transaction(move |tx| {
+            if let Some((day, up, down)) = daily_owned {
+                tx.execute(
+                    "INSERT INTO daily_traffic (day, up_bytes, down_bytes) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(day) DO UPDATE SET
+                         up_bytes = daily_traffic.up_bytes + excluded.up_bytes,
+                         down_bytes = daily_traffic.down_bytes + excluded.down_bytes",
+                    sql_params![day, up, down],
+                )?;
             }
-            update.execute(params![up, down, tag])?;
-        }
-        drop(update);
-        tx.commit()?;
-        Ok(())
+            if tx.kind() == DbKind::Postgres {
+                // Batch all active inbound traffic deltas into 1 UPDATE ... FROM (VALUES ...) per 200 tags
+                for chunk in deltas_vec.chunks(BATCH_ID_CHUNK) {
+                    let mut tuples = Vec::with_capacity(chunk.len());
+                    let mut params = Vec::with_capacity(chunk.len() * 3);
+                    for (idx, (tag, up, down)) in chunk.iter().enumerate() {
+                        let base = idx * 3;
+                        tuples.push(format!(
+                            "(?{}::text, ?{}::bigint, ?{}::bigint)",
+                            base + 1,
+                            base + 2,
+                            base + 3
+                        ));
+                        params.push(SqlVal::Text(tag.clone()));
+                        params.push(SqlVal::from(*up));
+                        params.push(SqlVal::from(*down));
+                    }
+                    let sql = format!(
+                        "UPDATE inbounds AS i
+                         SET up_bytes = i.up_bytes + v.up_delta,
+                             down_bytes = i.down_bytes + v.down_delta
+                         FROM (VALUES {}) AS v(tag, up_delta, down_delta)
+                         WHERE i.tag = v.tag",
+                        tuples.join(", ")
+                    );
+                    tx.execute(&sql, &params)?;
+                }
+            } else {
+                for (tag, up, down) in deltas_vec {
+                    tx.execute(
+                        "UPDATE inbounds SET up_bytes = up_bytes + ?1, down_bytes = down_bytes + ?2 WHERE tag = ?3",
+                        sql_params![up, down, tag],
+                    )?;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Checks monthly traffic reset, expiry timestamps, and traffic quotas.
@@ -1667,52 +2778,59 @@ impl Database {
         let now_ms = now_dt.timestamp_millis();
         let current_month = now_dt.format("%Y-%m").to_string();
         let today = now_dt.date_naive();
-        let cutoff_day = if today.succ_opt().unwrap().day() == 1 { 31 } else { today.day() };
-        let previous_month = today.with_day(1).unwrap().pred_opt().unwrap().format("%Y-%m").to_string();
+        let cutoff_day = if today.succ_opt().unwrap().day() == 1 {
+            31u32
+        } else {
+            today.day()
+        };
+        let previous_month = today
+            .with_day(1)
+            .unwrap()
+            .pred_opt()
+            .unwrap()
+            .format("%Y-%m")
+            .to_string();
 
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
+        self.backend.transaction(move |tx| {
+            // Catch up after downtime. An empty legacy marker establishes a baseline.
+            tx.execute(
+                "UPDATE inbounds SET
+                     up_bytes = CASE WHEN last_reset_month = '' THEN up_bytes ELSE 0 END,
+                     down_bytes = CASE WHEN last_reset_month = '' THEN down_bytes ELSE 0 END,
+                     last_reset_month = CASE WHEN auto_reset_day <= ?1 THEN ?2 ELSE ?3 END
+                 WHERE auto_reset_day > 0
+                   AND last_reset_month < CASE WHEN auto_reset_day <= ?1 THEN ?2 ELSE ?3 END",
+                sql_params![cutoff_day, current_month, previous_month],
+            )?;
 
-        // Catch up after downtime. An empty legacy marker establishes a baseline.
-        tx.execute(
-            "UPDATE inbounds SET
-                 up_bytes = CASE WHEN last_reset_month = '' THEN up_bytes ELSE 0 END,
-                 down_bytes = CASE WHEN last_reset_month = '' THEN down_bytes ELSE 0 END,
-                 last_reset_month = CASE WHEN auto_reset_day <= ?1 THEN ?2 ELSE ?3 END
-             WHERE auto_reset_day > 0
-               AND last_reset_month < CASE WHEN auto_reset_day <= ?1 THEN ?2 ELSE ?3 END",
-            params![cutoff_day, current_month, previous_month],
-        )?;
-
-        let mut stmt = tx.prepare_cached(
-            "UPDATE inbounds SET enable = 0, updated_at = ?1 WHERE id IN (
-                SELECT id FROM inbounds WHERE enable = 1 AND expiry_time > 0 AND expiry_time <= ?1
-                UNION ALL
-                SELECT id FROM inbounds WHERE enable = 1 AND total_quota_bytes > 0
-                    AND up_bytes + down_bytes >= total_quota_bytes
-             ) RETURNING tag"
-        )?;
-        let result_tags = stmt.query_map([now_ms], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        drop(stmt);
-        tx.commit()?;
-        Ok(result_tags)
+            let rows = tx.query_all(
+                "UPDATE inbounds SET enable = 0, updated_at = ?1 WHERE id IN (
+                    SELECT id FROM inbounds WHERE enable = 1 AND expiry_time > 0 AND expiry_time <= ?1
+                    UNION ALL
+                    SELECT id FROM inbounds WHERE enable = 1 AND total_quota_bytes > 0
+                        AND up_bytes + down_bytes >= total_quota_bytes
+                 ) RETURNING tag",
+                sql_params![now_ms],
+            )?;
+            rows.into_iter().map(|r| r.get_string(0)).collect()
+        })
     }
 
     // ==================== Certificates ====================
 
     fn query_records<T>(
-        &self, select: &str, order: &str, id: Option<i64>,
-        decode: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+        &self,
+        select: &str,
+        order: &str,
+        id: Option<i64>,
+        mut decode: impl FnMut(&SqlRow) -> Result<T>,
     ) -> Result<Vec<T>> {
-        let sql = match id {
-            Some(_) => format!("{select} WHERE id = ?1"),
-            None => format!("{select} ORDER BY {order}"),
+        let (sql, params): (String, Vec<SqlVal>) = match id {
+            Some(i) => (format!("{select} WHERE id = ?1"), vec![SqlVal::Int(i)]),
+            None => (format!("{select} ORDER BY {order}"), Vec::new()),
         };
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare_cached(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(id), decode)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let rows = self.backend.query_all(&sql, &params)?;
+        rows.iter().map(&mut decode).collect()
     }
 
     pub fn list_certificates(&self) -> Result<Vec<CertificateRecord>> {
@@ -1728,22 +2846,24 @@ impl Database {
             "SELECT id, name, cert_type, cert_file, key_file, domains_json, email,
                     directory_url, terms_of_service, challenge_type, http01_listen, remark, created_at
              FROM certificates",
-            "id ASC", id, |r| {
-                let domains_str: String = r.get(5)?;
+            "id ASC",
+            id,
+            |r| {
+                let domains_str = r.get_string(5)?;
                 Ok(CertificateRecord {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    cert_type: r.get(2)?,
-                    cert_file: r.get(3)?,
-                    key_file: r.get(4)?,
+                    id: r.get_i64(0)?,
+                    name: r.get_string(1)?,
+                    cert_type: r.get_string(2)?,
+                    cert_file: r.get_string(3)?,
+                    key_file: r.get_string(4)?,
                     domains: serde_json::from_str(&domains_str).unwrap_or_default(),
-                    email: r.get(6)?,
-                    directory_url: r.get(7)?,
-                    terms_of_service: r.get(8)?,
-                    challenge_type: r.get(9)?,
-                    http01_listen: r.get(10)?,
-                    remark: r.get(11)?,
-                    created_at: r.get(12)?,
+                    email: r.get_string(6)?,
+                    directory_url: r.get_string(7)?,
+                    terms_of_service: r.get_string(8)?,
+                    challenge_type: r.get_string(9)?,
+                    http01_listen: r.get_string(10)?,
+                    remark: r.get_string(11)?,
+                    created_at: r.get_i64(12)?,
                 })
             },
         )
@@ -1756,15 +2876,14 @@ impl Database {
         }
         let domains_json = serde_json::to_string(&c.domains)?;
         let now = Utc::now().timestamp_millis();
-        let conn = self.conn.lock();
         let id = if c.id > 0 {
-            conn.execute(
+            self.backend.execute(
                 "UPDATE certificates SET
                     name = ?1, cert_type = ?2, cert_file = ?3, key_file = ?4, domains_json = ?5,
                     email = ?6, directory_url = ?7, terms_of_service = ?8, challenge_type = ?9,
                     http01_listen = ?10, remark = ?11
                  WHERE id = ?12",
-                params![
+                sql_params![
                     name,
                     c.cert_type.trim(),
                     c.cert_file.trim(),
@@ -1781,13 +2900,59 @@ impl Database {
             )?;
             c.id
         } else {
-            conn.execute(
+            self.backend
+                .mutate_query_one(
+                    "INSERT INTO certificates (
+                        name, cert_type, cert_file, key_file, domains_json, email,
+                        directory_url, terms_of_service, challenge_type, http01_listen, remark, created_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                     RETURNING id",
+                    sql_params![
+                        name,
+                        c.cert_type.trim(),
+                        c.cert_file.trim(),
+                        c.key_file.trim(),
+                        domains_json,
+                        c.email.trim(),
+                        c.directory_url.trim(),
+                        c.terms_of_service.trim(),
+                        c.challenge_type.trim(),
+                        c.http01_listen.trim(),
+                        c.remark.trim(),
+                        now
+                    ],
+                )?
+                .get_i64(0)?
+        };
+        self.get_certificate(id)?
+            .ok_or_else(|| anyhow!("failed to reload certificate"))
+    }
+
+    pub fn restore_certificate(&self, c: &CertificateRecord) -> Result<()> {
+        let domains_json = serde_json::to_string(&c.domains)?;
+        let c = c.clone();
+        self.backend.transaction(move |tx| {
+            tx.execute(
                 "INSERT INTO certificates (
-                    name, cert_type, cert_file, key_file, domains_json, email,
+                    id, name, cert_type, cert_file, key_file, domains_json, email,
                     directory_url, terms_of_service, challenge_type, http01_listen, remark, created_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                params![
-                    name,
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    cert_type = excluded.cert_type,
+                    cert_file = excluded.cert_file,
+                    key_file = excluded.key_file,
+                    domains_json = excluded.domains_json,
+                    email = excluded.email,
+                    directory_url = excluded.directory_url,
+                    terms_of_service = excluded.terms_of_service,
+                    challenge_type = excluded.challenge_type,
+                    http01_listen = excluded.http01_listen,
+                    remark = excluded.remark,
+                    created_at = excluded.created_at",
+                sql_params![
+                    c.id,
+                    c.name.trim(),
                     c.cert_type.trim(),
                     c.cert_file.trim(),
                     c.key_file.trim(),
@@ -1798,46 +2963,17 @@ impl Database {
                     c.challenge_type.trim(),
                     c.http01_listen.trim(),
                     c.remark.trim(),
-                    now
+                    c.created_at
                 ],
             )?;
-            conn.last_insert_rowid()
-        };
-        drop(conn);
-        self.get_certificate(id)?
-            .ok_or_else(|| anyhow!("failed to reload certificate"))
-    }
-
-    pub fn restore_certificate(&self, c: &CertificateRecord) -> Result<()> {
-        let domains_json = serde_json::to_string(&c.domains)?;
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT OR REPLACE INTO certificates (
-                id, name, cert_type, cert_file, key_file, domains_json, email,
-                directory_url, terms_of_service, challenge_type, http01_listen, remark, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            params![
-                c.id,
-                c.name.trim(),
-                c.cert_type.trim(),
-                c.cert_file.trim(),
-                c.key_file.trim(),
-                domains_json,
-                c.email.trim(),
-                c.directory_url.trim(),
-                c.terms_of_service.trim(),
-                c.challenge_type.trim(),
-                c.http01_listen.trim(),
-                c.remark.trim(),
-                c.created_at
-            ],
-        )?;
-        Ok(())
+            Self::sync_pg_sequence_monotonic(tx, "certificates")?;
+            Ok(())
+        })
     }
 
     pub fn delete_certificate(&self, id: i64) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute("DELETE FROM certificates WHERE id = ?1", params![id])?;
+        self.backend
+            .execute("DELETE FROM certificates WHERE id = ?1", sql_params![id])?;
         Ok(())
     }
 
@@ -1856,21 +2992,23 @@ impl Database {
             "SELECT id, name, enable, group_type, default_member, test_url, interval_secs,
                     timeout_ms, tolerance_ms, members_json, raw_chains_yaml, remark
              FROM outbound_groups",
-            "id ASC", id, |r| {
-                let m_str: String = r.get(9)?;
+            "id ASC",
+            id,
+            |r| {
+                let m_str = r.get_string(9)?;
                 Ok(OutboundGroupRecord {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    enable: r.get::<_, i64>(2)? != 0,
-                    group_type: r.get(3)?,
-                    default_member: r.get(4)?,
-                    test_url: r.get(5)?,
-                    interval_secs: r.get::<_, i64>(6)?.max(1) as u64,
-                    timeout_ms: r.get::<_, i64>(7)?.max(100) as u64,
-                    tolerance_ms: r.get::<_, i64>(8)?.max(0) as u64,
+                    id: r.get_i64(0)?,
+                    name: r.get_string(1)?,
+                    enable: r.get_bool(2)?,
+                    group_type: r.get_string(3)?,
+                    default_member: r.get_string(4)?,
+                    test_url: r.get_string(5)?,
+                    interval_secs: r.get_i64(6)?.max(1) as u64,
+                    timeout_ms: r.get_i64(7)?.max(100) as u64,
+                    tolerance_ms: r.get_i64(8)?.max(0) as u64,
                     members: serde_json::from_str(&m_str).unwrap_or_default(),
-                    raw_chains_yaml: r.get(10)?,
-                    remark: r.get(11)?,
+                    raw_chains_yaml: r.get_string(10)?,
+                    remark: r.get_string(11)?,
                 })
             },
         )
@@ -1885,17 +3023,16 @@ impl Database {
             ));
         }
         let m_json = serde_json::to_string(&g.members)?;
-        let conn = self.conn.lock();
         let id = if g.id > 0 {
-            conn.execute(
+            self.backend.execute(
                 "UPDATE outbound_groups SET
                     name = ?1, enable = ?2, group_type = ?3, default_member = ?4, test_url = ?5,
                     interval_secs = ?6, timeout_ms = ?7, tolerance_ms = ?8, members_json = ?9,
                     raw_chains_yaml = ?10, remark = ?11
                  WHERE id = ?12",
-                params![
+                sql_params![
                     name,
-                    if g.enable { 1 } else { 0 },
+                    g.enable,
                     g.group_type.trim(),
                     g.default_member.trim(),
                     g.test_url.trim(),
@@ -1910,35 +3047,36 @@ impl Database {
             )?;
             g.id
         } else {
-            conn.execute(
-                "INSERT INTO outbound_groups (
-                    name, enable, group_type, default_member, test_url, interval_secs,
-                    timeout_ms, tolerance_ms, members_json, raw_chains_yaml, remark
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![
-                    name,
-                    if g.enable { 1 } else { 0 },
-                    g.group_type.trim(),
-                    g.default_member.trim(),
-                    g.test_url.trim(),
-                    g.interval_secs as i64,
-                    g.timeout_ms as i64,
-                    g.tolerance_ms as i64,
-                    m_json,
-                    g.raw_chains_yaml,
-                    g.remark.trim(),
-                ],
-            )?;
-            conn.last_insert_rowid()
+            self.backend
+                .mutate_query_one(
+                    "INSERT INTO outbound_groups (
+                        name, enable, group_type, default_member, test_url, interval_secs,
+                        timeout_ms, tolerance_ms, members_json, raw_chains_yaml, remark
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                     RETURNING id",
+                    sql_params![
+                        name,
+                        g.enable,
+                        g.group_type.trim(),
+                        g.default_member.trim(),
+                        g.test_url.trim(),
+                        g.interval_secs as i64,
+                        g.timeout_ms as i64,
+                        g.tolerance_ms as i64,
+                        m_json,
+                        g.raw_chains_yaml,
+                        g.remark.trim(),
+                    ],
+                )?
+                .get_i64(0)?
         };
-        drop(conn);
         self.get_outbound_group(id)?
             .ok_or_else(|| anyhow!("failed to reload outbound group"))
     }
 
     pub fn delete_outbound_group(&self, id: i64) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute("DELETE FROM outbound_groups WHERE id = ?1", params![id])?;
+        self.backend
+            .execute("DELETE FROM outbound_groups WHERE id = ?1", sql_params![id])?;
         Ok(())
     }
 
@@ -1955,74 +3093,76 @@ impl Database {
             "SELECT id, priority, enable, remark, match_type, match_value, action, outbound,
                     no_resolve, override_address
              FROM routing_rules",
-            "priority ASC, id ASC", id, |r| {
+            "priority ASC, id ASC",
+            id,
+            |r| {
                 Ok(RoutingRuleRecord {
-                    id: r.get(0)?,
-                    priority: r.get(1)?,
-                    enable: r.get::<_, i64>(2)? != 0,
-                    remark: r.get(3)?,
-                    match_type: r.get(4)?,
-                    match_value: r.get(5)?,
-                    action: r.get(6)?,
-                    outbound: r.get(7)?,
-                    no_resolve: r.get::<_, i64>(8)? != 0,
-                    override_address: r.get(9)?,
+                    id: r.get_i64(0)?,
+                    priority: r.get_i64(1)?,
+                    enable: r.get_bool(2)?,
+                    remark: r.get_string(3)?,
+                    match_type: r.get_string(4)?,
+                    match_value: r.get_string(5)?,
+                    action: r.get_string(6)?,
+                    outbound: r.get_string(7)?,
+                    no_resolve: r.get_bool(8)?,
+                    override_address: r.get_string(9)?,
                 })
             },
         )
     }
 
     pub fn save_routing_rule(&self, r: RoutingRuleRecord) -> Result<RoutingRuleRecord> {
-        let conn = self.conn.lock();
         let id = if r.id > 0 {
-            conn.execute(
+            self.backend.execute(
                 "UPDATE routing_rules SET
                     priority = ?1, enable = ?2, remark = ?3, match_type = ?4,
                     match_value = ?5, action = ?6, outbound = ?7, no_resolve = ?8,
                     override_address = ?9
                  WHERE id = ?10",
-                params![
+                sql_params![
                     r.priority,
-                    if r.enable { 1 } else { 0 },
+                    r.enable,
                     r.remark.trim(),
                     r.match_type.trim(),
                     r.match_value.trim(),
                     r.action.trim(),
                     r.outbound.trim(),
-                    if r.no_resolve { 1 } else { 0 },
+                    r.no_resolve,
                     r.override_address.trim(),
                     r.id
                 ],
             )?;
             r.id
         } else {
-            conn.execute(
-                "INSERT INTO routing_rules (
-                    priority, enable, remark, match_type, match_value, action, outbound,
-                    no_resolve, override_address
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    r.priority,
-                    if r.enable { 1 } else { 0 },
-                    r.remark.trim(),
-                    r.match_type.trim(),
-                    r.match_value.trim(),
-                    r.action.trim(),
-                    r.outbound.trim(),
-                    if r.no_resolve { 1 } else { 0 },
-                    r.override_address.trim()
-                ],
-            )?;
-            conn.last_insert_rowid()
+            self.backend
+                .mutate_query_one(
+                    "INSERT INTO routing_rules (
+                        priority, enable, remark, match_type, match_value, action, outbound,
+                        no_resolve, override_address
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     RETURNING id",
+                    sql_params![
+                        r.priority,
+                        r.enable,
+                        r.remark.trim(),
+                        r.match_type.trim(),
+                        r.match_value.trim(),
+                        r.action.trim(),
+                        r.outbound.trim(),
+                        r.no_resolve,
+                        r.override_address.trim()
+                    ],
+                )?
+                .get_i64(0)?
         };
-        drop(conn);
         self.get_routing_rule(id)?
             .ok_or_else(|| anyhow!("failed to reload routing rule"))
     }
 
     pub fn delete_routing_rule(&self, id: i64) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute("DELETE FROM routing_rules WHERE id = ?1", params![id])?;
+        self.backend
+            .execute("DELETE FROM routing_rules WHERE id = ?1", sql_params![id])?;
         Ok(())
     }
 
@@ -2040,17 +3180,19 @@ impl Database {
         self.query_records(
             "SELECT id, name, enable, servers_json, hosts_json, remark, created_at
              FROM dns_groups",
-            "id ASC", id, |r| {
-                let s_str: String = r.get(3)?;
-                let h_str: String = r.get(4)?;
+            "id ASC",
+            id,
+            |r| {
+                let s_str = r.get_string(3)?;
+                let h_str = r.get_string(4)?;
                 Ok(DnsGroupRecord {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    enable: r.get::<_, i64>(2)? != 0,
+                    id: r.get_i64(0)?,
+                    name: r.get_string(1)?,
+                    enable: r.get_bool(2)?,
                     servers: serde_json::from_str(&s_str).unwrap_or_default(),
                     hosts: serde_json::from_str(&h_str).unwrap_or_default(),
-                    remark: r.get(5)?,
-                    created_at: r.get(6)?,
+                    remark: r.get_string(5)?,
+                    created_at: r.get_i64(6)?,
                 })
             },
         )
@@ -2066,44 +3208,30 @@ impl Database {
         let s_json = serde_json::to_string(&g.servers)?;
         let h_json = serde_json::to_string(&g.hosts)?;
         let now = Utc::now().timestamp_millis();
-        let conn = self.conn.lock();
         let id = if g.id > 0 {
-            conn.execute(
+            self.backend.execute(
                 "UPDATE dns_groups SET name = ?1, enable = ?2, servers_json = ?3, hosts_json = ?4, remark = ?5
                  WHERE id = ?6",
-                params![
-                    name,
-                    if g.enable { 1 } else { 0 },
-                    s_json,
-                    h_json,
-                    g.remark.trim(),
-                    g.id
-                ],
+                sql_params![name, g.enable, s_json, h_json, g.remark.trim(), g.id],
             )?;
             g.id
         } else {
-            conn.execute(
-                "INSERT INTO dns_groups (name, enable, servers_json, hosts_json, remark, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    name,
-                    if g.enable { 1 } else { 0 },
-                    s_json,
-                    h_json,
-                    g.remark.trim(),
-                    now
-                ],
-            )?;
-            conn.last_insert_rowid()
+            self.backend
+                .mutate_query_one(
+                    "INSERT INTO dns_groups (name, enable, servers_json, hosts_json, remark, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     RETURNING id",
+                    sql_params![name, g.enable, s_json, h_json, g.remark.trim(), now],
+                )?
+                .get_i64(0)?
         };
-        drop(conn);
         self.get_dns_group(id)?
             .ok_or_else(|| anyhow!("failed to reload DNS group"))
     }
 
     pub fn delete_dns_group(&self, id: i64) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute("DELETE FROM dns_groups WHERE id = ?1", params![id])?;
+        self.backend
+            .execute("DELETE FROM dns_groups WHERE id = ?1", sql_params![id])?;
         Ok(())
     }
 
@@ -2121,15 +3249,17 @@ impl Database {
         self.query_records(
             "SELECT id, name, enable, items_json, remark, created_at
              FROM rule_source_groups",
-            "id ASC", id, |r| {
-                let items_str: String = r.get(3)?;
+            "id ASC",
+            id,
+            |r| {
+                let items_str = r.get_string(3)?;
                 Ok(RuleSourceGroupRecord {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    enable: r.get::<_, i64>(2)? != 0,
+                    id: r.get_i64(0)?,
+                    name: r.get_string(1)?,
+                    enable: r.get_bool(2)?,
                     items: serde_json::from_str(&items_str).unwrap_or_default(),
-                    remark: r.get(4)?,
-                    created_at: r.get(5)?,
+                    remark: r.get_string(4)?,
+                    created_at: r.get_i64(5)?,
                 })
             },
         )
@@ -2145,67 +3275,56 @@ impl Database {
         }
         let items_json = serde_json::to_string(&g.items)?;
         let now = Utc::now().timestamp_millis();
-        let conn = self.conn.lock();
         let id = if g.id > 0 {
-            conn.execute(
+            self.backend.execute(
                 "UPDATE rule_source_groups SET name = ?1, enable = ?2, items_json = ?3, remark = ?4
                  WHERE id = ?5",
-                params![
-                    name,
-                    if g.enable { 1 } else { 0 },
-                    items_json,
-                    g.remark.trim(),
-                    g.id
-                ],
+                sql_params![name, g.enable, items_json, g.remark.trim(), g.id],
             )?;
             g.id
         } else {
-            conn.execute(
-                "INSERT INTO rule_source_groups (name, enable, items_json, remark, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    name,
-                    if g.enable { 1 } else { 0 },
-                    items_json,
-                    g.remark.trim(),
-                    now
-                ],
-            )?;
-            conn.last_insert_rowid()
+            self.backend
+                .mutate_query_one(
+                    "INSERT INTO rule_source_groups (name, enable, items_json, remark, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     RETURNING id",
+                    sql_params![name, g.enable, items_json, g.remark.trim(), now],
+                )?
+                .get_i64(0)?
         };
-        drop(conn);
         self.get_rule_source_group(id)?
             .ok_or_else(|| anyhow!("failed to reload rule source group"))
     }
 
     pub fn update_rule_source_items(&self, id: i64, items: &[RuleSourceItem]) -> Result<()> {
         let items_json = serde_json::to_string(items)?;
-        let conn = self.conn.lock();
-        conn.execute(
+        self.backend.execute(
             "UPDATE rule_source_groups SET items_json = ?1 WHERE id = ?2",
-            params![items_json, id],
+            sql_params![items_json, id],
         )?;
         Ok(())
     }
 
     pub fn delete_rule_source_group(&self, id: i64) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute("DELETE FROM rule_source_groups WHERE id = ?1", params![id])?;
+        self.backend.execute(
+            "DELETE FROM rule_source_groups WHERE id = ?1",
+            sql_params![id],
+        )?;
         Ok(())
     }
 
     // ==================== Subscriptions ====================
 
-    fn subscription_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SubscriptionRecord> {
+    fn subscription_from_row(r: &SqlRow) -> Result<SubscriptionRecord> {
         Ok(SubscriptionRecord {
-            id: r.get(0)?,
-            sub_id: r.get(1)?,
-            token: r.get(2)?,
-            name: r.get(3)?,
-            enable: r.get::<_, i64>(4)? != 0,
-            template: r.get(5)?,
-            include_cluster: r.get::<_, i64>(6)? != 0,
-            created_at: r.get(7)?,
+            id: r.get_i64(0)?,
+            sub_id: r.get_string(1)?,
+            token: r.get_string(2)?,
+            name: r.get_string(3)?,
+            enable: r.get_bool(4)?,
+            template: r.get_string(5)?,
+            include_cluster: r.get_bool(6)?,
+            created_at: r.get_i64(7)?,
         })
     }
 
@@ -2220,24 +3339,25 @@ impl Database {
     fn read_subscriptions(&self, id: Option<i64>) -> Result<Vec<SubscriptionRecord>> {
         self.query_records(
             "SELECT id, sub_id, token, name, enable, template, include_cluster, created_at FROM subscriptions",
-            "id ASC", id, Self::subscription_from_row,
+            "id ASC",
+            id,
+            Self::subscription_from_row,
         )
     }
 
     pub fn find_subscription_by_token(&self, token: &str) -> Result<Option<SubscriptionRecord>> {
-        let conn = self.conn.lock();
-        conn.query_row(
-            "SELECT id, sub_id, token, name, enable, template, include_cluster, created_at FROM subscriptions WHERE token = ?1 AND enable = 1",
-            params![token],
-            Self::subscription_from_row,
-        )
-        .optional()
-        .map_err(Into::into)
+        self.backend
+            .query_opt(
+                "SELECT id, sub_id, token, name, enable, template, include_cluster, created_at
+                 FROM subscriptions WHERE token = ?1 AND enable = 1",
+                sql_params![token],
+            )?
+            .map(|r| Self::subscription_from_row(&r))
+            .transpose()
     }
 
     pub fn subscriptions_with_counts(&self) -> Result<Vec<(SubscriptionRecord, i64)>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare_cached(
+        let rows = self.backend.query_all(
             "WITH counts AS (
                  SELECT c.sub_id, COUNT(*) AS nodes
                  FROM clients c JOIN inbounds i ON i.id = c.inbound_id
@@ -2245,16 +3365,16 @@ impl Database {
                  GROUP BY c.sub_id
              )
              SELECT s.id, s.sub_id, s.token, s.name, s.enable, s.template, s.include_cluster, s.created_at,
-                    CASE WHEN s.sub_id = 'all' COLLATE NOCASE OR s.sub_id = '*'
-                         THEN (SELECT COALESCE(SUM(nodes), 0) FROM counts)
+                    CASE WHEN LOWER(s.sub_id) = 'all' OR s.sub_id = '*'
+                         THEN (SELECT CAST(COALESCE(SUM(nodes), 0) AS BIGINT) FROM counts)
                          ELSE COALESCE(counts.nodes, 0) END
              FROM subscriptions s LEFT JOIN counts ON counts.sub_id = s.sub_id
              ORDER BY s.id",
+            sql_params![],
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((Self::subscription_from_row(row)?, row.get(8)?))
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        rows.iter()
+            .map(|r| Ok((Self::subscription_from_row(r)?, r.get_i64(8)?)))
+            .collect()
     }
 
     pub fn save_subscription(&self, s: SubscriptionRecord) -> Result<SubscriptionRecord> {
@@ -2279,62 +3399,61 @@ impl Database {
             _ => String::new(),
         };
         let now = Utc::now().timestamp_millis();
-        let conn = self.conn.lock();
         let id = if s.id > 0 {
-            conn.execute(
+            self.backend.execute(
                 "UPDATE subscriptions SET sub_id = ?1, token = ?2, name = ?3, enable = ?4, template = ?5, include_cluster = ?6 WHERE id = ?7",
-                params![sub_id, token, name, if s.enable { 1 } else { 0 }, template, if s.include_cluster { 1 } else { 0 }, s.id],
+                sql_params![sub_id, token, name, s.enable, template, s.include_cluster, s.id],
             )?;
             s.id
         } else {
-            conn.execute(
-                "INSERT INTO subscriptions (sub_id, token, name, enable, template, include_cluster, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![sub_id, token, name, if s.enable { 1 } else { 0 }, template, if s.include_cluster { 1 } else { 0 }, now],
-            )?;
-            conn.last_insert_rowid()
+            self.backend
+                .mutate_query_one(
+                    "INSERT INTO subscriptions (sub_id, token, name, enable, template, include_cluster, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     RETURNING id",
+                    sql_params![sub_id, token, name, s.enable, template, s.include_cluster, now],
+                )?
+                .get_i64(0)?
         };
-        drop(conn);
         self.get_subscription(id)?
             .ok_or_else(|| anyhow!("failed to reload subscription"))
     }
 
     pub fn rotate_subscription_token(&self, id: i64) -> Result<SubscriptionRecord> {
         let new_tok = generate_random_alnum(22);
-        let conn = self.conn.lock();
-        conn.execute(
+        self.backend.execute(
             "UPDATE subscriptions SET token = ?1 WHERE id = ?2",
-            params![new_tok, id],
+            sql_params![new_tok, id],
         )?;
-        drop(conn);
         self.get_subscription(id)?
             .ok_or_else(|| anyhow!("subscription not found"))
     }
 
     pub fn delete_subscription(&self, id: i64) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute("DELETE FROM subscriptions WHERE id = ?1", params![id])?;
+        self.backend
+            .execute("DELETE FROM subscriptions WHERE id = ?1", sql_params![id])?;
         Ok(())
     }
 
     // ==================== Cluster Nodes & Local Federation Identity ====================
 
-    fn cluster_node_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClusterNodeRecord> {
+    fn cluster_node_from_row(r: &SqlRow) -> Result<ClusterNodeRecord> {
         Ok(ClusterNodeRecord {
-            id: r.get(0)?,
-            name: r.get(1)?,
-            region: r.get(2)?,
-            region_flag: r.get(3)?,
-            api_url: r.get(4)?,
-            api_token: r.get(5)?,
-            share_host_override: r.get(6)?,
-            allow_insecure: r.get::<_, i64>(7)? != 0,
-            enable: r.get::<_, i64>(8)? != 0,
-            include_in_sub: r.get::<_, i64>(9)? != 0,
-            node_prefix: r.get(10)?,
-            remark: r.get(11)?,
-            sort_order: r.get(12)?,
-            created_at: r.get(13)?,
-            updated_at: r.get(14)?,
+            id: r.get_i64(0)?,
+            name: r.get_string(1)?,
+            region: r.get_string(2)?,
+            region_flag: r.get_string(3)?,
+            api_url: r.get_string(4)?,
+            api_token: r.get_string(5)?,
+            share_host_override: r.get_string(6)?,
+            allow_insecure: r.get_bool(7)?,
+            enable: r.get_bool(8)?,
+            include_in_sub: r.get_bool(9)?,
+            node_prefix: r.get_string(10)?,
+            remark: r.get_string(11)?,
+            sort_order: r.get_i64(12)?,
+            created_at: r.get_i64(13)?,
+            updated_at: r.get_i64(14)?,
         })
     }
 
@@ -2373,15 +3492,15 @@ impl Database {
         n.remark = n.remark.trim().to_string();
 
         let now = Utc::now().timestamp_millis();
-        let conn = self.conn.lock();
         let id = if n.id > 0 {
-            let existing_token: Option<String> = conn
-                .query_row(
+            let existing_token = self
+                .backend
+                .query_opt(
                     "SELECT api_token FROM cluster_nodes WHERE id = ?1",
-                    params![n.id],
-                    |r| r.get(0),
-                )
-                .optional()?;
+                    sql_params![n.id],
+                )?
+                .map(|r| r.get_string(0))
+                .transpose()?;
             let Some(prev_tok) = existing_token else {
                 return Err(anyhow!("Cluster node #{} not found", n.id));
             };
@@ -2393,23 +3512,23 @@ impl Database {
             if final_token.is_empty() {
                 return Err(anyhow!("Remote node API token must not be empty"));
             }
-            conn.execute(
+            self.backend.execute(
                 "UPDATE cluster_nodes SET
                     name = ?1, region = ?2, region_flag = ?3, api_url = ?4, api_token = ?5,
                     share_host_override = ?6, allow_insecure = ?7, enable = ?8,
                     include_in_sub = ?9, node_prefix = ?10, remark = ?11, sort_order = ?12,
                     updated_at = ?13
                  WHERE id = ?14",
-                params![
+                sql_params![
                     n.name,
                     n.region,
                     n.region_flag,
                     n.api_url,
                     final_token,
                     n.share_host_override,
-                    if n.allow_insecure { 1 } else { 0 },
-                    if n.enable { 1 } else { 0 },
-                    if n.include_in_sub { 1 } else { 0 },
+                    n.allow_insecure,
+                    n.enable,
+                    n.include_in_sub,
                     n.node_prefix,
                     n.remark,
                     n.sort_order,
@@ -2422,44 +3541,44 @@ impl Database {
             if n.api_token.is_empty() {
                 return Err(anyhow!("Remote node API token must not be empty"));
             }
-            conn.execute(
-                "INSERT INTO cluster_nodes (
-                    name, region, region_flag, api_url, api_token, share_host_override,
-                    allow_insecure, enable, include_in_sub, node_prefix, remark, sort_order,
-                    created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
-                params![
-                    n.name,
-                    n.region,
-                    n.region_flag,
-                    n.api_url,
-                    n.api_token,
-                    n.share_host_override,
-                    if n.allow_insecure { 1 } else { 0 },
-                    if n.enable { 1 } else { 0 },
-                    if n.include_in_sub { 1 } else { 0 },
-                    n.node_prefix,
-                    n.remark,
-                    n.sort_order,
-                    now
-                ],
-            )?;
-            conn.last_insert_rowid()
+            self.backend
+                .mutate_query_one(
+                    "INSERT INTO cluster_nodes (
+                        name, region, region_flag, api_url, api_token, share_host_override,
+                        allow_insecure, enable, include_in_sub, node_prefix, remark, sort_order,
+                        created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)
+                     RETURNING id",
+                    sql_params![
+                        n.name,
+                        n.region,
+                        n.region_flag,
+                        n.api_url,
+                        n.api_token,
+                        n.share_host_override,
+                        n.allow_insecure,
+                        n.enable,
+                        n.include_in_sub,
+                        n.node_prefix,
+                        n.remark,
+                        n.sort_order,
+                        now
+                    ],
+                )?
+                .get_i64(0)?
         };
-        drop(conn);
         self.get_cluster_node(id)?
             .ok_or_else(|| anyhow!("failed to reload cluster node"))
     }
 
     pub fn delete_cluster_node(&self, id: i64) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute("DELETE FROM cluster_nodes WHERE id = ?1", params![id])?;
+        self.backend
+            .execute("DELETE FROM cluster_nodes WHERE id = ?1", sql_params![id])?;
         Ok(())
     }
 
     pub fn get_cluster_local_config(&self) -> Result<ClusterLocalConfig> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
+        let rows = self.backend.query_all(
             "SELECT key, value FROM settings WHERE key IN (
                 'cluster_instance_id',
                 'cluster_local_name',
@@ -2467,11 +3586,12 @@ impl Database {
                 'cluster_local_region_flag',
                 'cluster_api_token'
             )",
+            sql_params![],
         )?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         let mut cfg = ClusterLocalConfig::default();
         for row in rows {
-            let (k, v) = row?;
+            let k = row.get_string(0)?;
+            let v = row.get_string(1)?;
             match k.as_str() {
                 "cluster_instance_id" => cfg.instance_id = v,
                 "cluster_local_name" => cfg.local_name = v,
@@ -2481,29 +3601,26 @@ impl Database {
                 _ => {}
             }
         }
-        drop(stmt);
 
         if cfg.instance_id.trim().is_empty() {
             cfg.instance_id = generate_uuid();
-            conn.execute(
+            self.backend.execute(
                 "INSERT INTO settings (key, value) VALUES ('cluster_instance_id', ?1)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![&cfg.instance_id],
+                sql_params![cfg.instance_id.clone()],
             )?;
         }
         Ok(cfg)
     }
 
     pub fn get_cluster_api_token(&self) -> Result<Option<String>> {
-        let conn = self.conn.lock();
-        let val = conn
-            .query_row(
+        self.backend
+            .query_opt(
                 "SELECT value FROM settings WHERE key = 'cluster_api_token'",
-                [],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?;
-        Ok(val)
+                sql_params![],
+            )?
+            .map(|r| r.get_string(0))
+            .transpose()
     }
 
     pub fn save_cluster_local_identity(
@@ -2512,21 +3629,21 @@ impl Database {
         local_region: &str,
         local_region_flag: &str,
     ) -> Result<ClusterLocalConfig> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        for (k, v) in [
-            ("cluster_local_name", local_name.trim()),
-            ("cluster_local_region", local_region.trim()),
-            ("cluster_local_region_flag", local_region_flag.trim()),
-        ] {
-            tx.execute(
-                "INSERT INTO settings (key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![k, v],
-            )?;
+        let pairs = [
+            ("cluster_local_name", local_name.trim().to_string()),
+            ("cluster_local_region", local_region.trim().to_string()),
+            (
+                "cluster_local_region_flag",
+                local_region_flag.trim().to_string(),
+            ),
+        ];
+        let sql = build_settings_batch_sql(pairs.len(), true);
+        let mut vals = Vec::with_capacity(pairs.len() * 2);
+        for (k, v) in pairs {
+            vals.push(SqlVal::from(k));
+            vals.push(SqlVal::from(v));
         }
-        tx.commit()?;
-        drop(conn);
+        self.backend.execute(&sql, &vals)?;
         self.get_cluster_local_config()
     }
 
@@ -2541,15 +3658,13 @@ impl Database {
     }
 
     pub fn get_cluster_instance_id(&self) -> Result<Option<String>> {
-        let conn = self.conn.lock();
-        let val = conn
-            .query_row(
+        self.backend
+            .query_opt(
                 "SELECT value FROM settings WHERE key = 'cluster_instance_id'",
-                [],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?;
-        Ok(val)
+                sql_params![],
+            )?
+            .map(|r| r.get_string(0))
+            .transpose()
     }
 
     pub fn verify_cluster_api_token(&self, candidate: &str) -> bool {
@@ -2560,7 +3675,7 @@ impl Database {
         let stored_opt = match self.get_cluster_api_token() {
             Ok(v) => v,
             Err(e) => {
-                tracing::warn!("failed to read cluster_api_token from SQLite: {e:#}");
+                tracing::warn!("failed to read cluster_api_token from database: {e:#}");
                 return false;
             }
         };
@@ -2621,9 +3736,11 @@ pub(crate) fn overlapping_port(ranges: &[(u16, u16)], other: u16, spec: &str) ->
         return Some(other);
     }
     let others = crate::yaml_gen::parse_port_ranges(other, spec).ok()?;
-    ranges.iter().find_map(|&(lo, hi)| others.iter().find_map(|&(a, b)| {
-        (lo <= b && a <= hi).then(|| lo.max(a))
-    }))
+    ranges.iter().find_map(|&(lo, hi)| {
+        others
+            .iter()
+            .find_map(|&(a, b)| (lo <= b && a <= hi).then(|| lo.max(a)))
+    })
 }
 
 // Month containing the most recent scheduled reset, using UTC as the accounting clock.
@@ -2646,7 +3763,9 @@ pub fn validated_base_path(path: &str) -> Result<String> {
     }
     let url = url::Url::parse(&format!("http://localhost{path}"))?;
     if url.path() != path || url.query().is_some() || url.fragment().is_some() {
-        anyhow::bail!("Panel base path must be a URL path without dot segments, query or fragment");
+        anyhow::bail!(
+            "Panel base path must be a URL path without dot segments, query or fragment"
+        );
     }
     Ok(path)
 }
@@ -2774,11 +3893,17 @@ mod tests {
             "clients":[{"name":"one","total_quota_bytes":999},{"name":"two","expiry_time":123}]
         }))?)?;
         let first_id = ib.clients[0].id;
-        db.conn.lock().execute("UPDATE clients SET up_bytes=70,down_bytes=40 WHERE id=?1", [first_id])?;
+        db.backend.execute(
+            "UPDATE clients SET up_bytes=70,down_bytes=40 WHERE id=?1",
+            sql_params![first_id],
+        )?;
         ib.remark = "renamed".into();
         let saved = db.update_inbound(ib.id, ib)?;
         let c = &saved.clients[0];
-        assert_eq!((c.id, c.up_bytes, c.down_bytes, c.total_quota_bytes), (first_id, 70, 40, 999));
+        assert_eq!(
+            (c.id, c.up_bytes, c.down_bytes, c.total_quota_bytes),
+            (first_id, 70, 40, 999)
+        );
         assert_eq!(saved.clients[1].expiry_time, 123);
         let mut changed = saved.clone();
         changed.clients.remove(0);
@@ -2798,11 +3923,15 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let db = Database::open(&dir.path().join("panel.db"), dir.path())?;
         for port in [65529, 65530, 65532, 65533, 65534] {
-            db.create_inbound(serde_json::from_value(json!({"protocol":"socks","remark":"p","port":port}))?)?;
+            db.create_inbound(serde_json::from_value(
+                json!({"protocol":"socks","remark":"p","port":port}),
+            )?)?;
         }
         assert_eq!(db.next_available_port(65529)?, 65531);
         assert_eq!(db.next_available_port(65532)?, 65535);
-        db.create_inbound(serde_json::from_value(json!({"protocol":"socks","remark":"last","port":65535}))?)?;
+        db.create_inbound(serde_json::from_value(
+            json!({"protocol":"socks","remark":"last","port":65535}),
+        )?)?;
         assert!(db.next_available_port(65532).is_err());
         Ok(())
     }
@@ -2836,9 +3965,13 @@ mod tests {
         db.set_setting_kv("public_host", "live.example")?;
         let other = Database::open(&dir.path().join("old.db"), dir.path())?;
         other.set_setting_kv("public_host", "old.example")?;
-        other.conn.lock().execute_batch("ALTER TABLE subscriptions DROP COLUMN template")?;
+        other
+            .backend
+            .execute_batch("ALTER TABLE subscriptions DROP COLUMN template")?;
         let old = other.backup_snapshot()?;
-        other.conn.lock().execute_batch("ALTER TABLE clients RENAME COLUMN name TO legacy_name")?;
+        other
+            .backend
+            .execute_batch("ALTER TABLE clients RENAME COLUMN name TO legacy_name")?;
         assert!(db.restore_from_bytes(&other.backup_snapshot()?).is_err());
         assert_eq!(db.get_settings()?.public_host, "live.example");
         let before = db.restore_from_bytes(&old)?;
@@ -2854,11 +3987,13 @@ mod tests {
     fn failed_client_reset_rolls_back_inbound_totals() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let db = Database::open(&dir.path().join("panel.db"), dir.path())?;
-        let ib = db.create_inbound(serde_json::from_value(json!({"protocol":"anytls","remark":"q","port":23456}))?)?;
+        let ib = db.create_inbound(serde_json::from_value(
+            json!({"protocol":"anytls","remark":"q","port":23456}),
+        )?)?;
         db.add_traffic_deltas(&HashMap::from([(ib.tag, (13, 21))]), None)?;
-        db.conn.lock().execute_batch(
+        db.backend.execute_batch(
             "CREATE TRIGGER reject_reset BEFORE UPDATE OF up_bytes ON clients
-             BEGIN SELECT RAISE(ABORT, 'reset failure'); END;"
+             BEGIN SELECT RAISE(ABORT, 'reset failure'); END;",
         )?;
         assert!(db.reset_inbound_traffic(ib.id).is_err());
         assert!(db.reset_all_traffic().is_err());
@@ -2875,8 +4010,13 @@ mod tests {
         let ib = db.create_inbound(serde_json::from_value(json!({
             "protocol":"socks","remark":"quota","port":24000,"auto_reset_day":31
         }))?)?;
-        db.conn.lock().execute("UPDATE inbounds SET last_reset_month='2024-01', up_bytes=5", [])?;
-        let run = |month, day| db.enforce_quotas_at(Utc.with_ymd_and_hms(2024, month, day, 12, 0, 0).unwrap());
+        db.backend.execute(
+            "UPDATE inbounds SET last_reset_month='2024-01', up_bytes=5",
+            sql_params![],
+        )?;
+        let run = |month, day| {
+            db.enforce_quotas_at(Utc.with_ymd_and_hms(2024, month, day, 12, 0, 0).unwrap())
+        };
         run(2, 28)?;
         assert_eq!(db.inbound_totals()?.up_bytes, 5);
         run(2, 29)?;
@@ -2893,13 +4033,17 @@ mod tests {
 
     #[test]
     fn wireguard_ipv6_only_auto_allocation_has_no_duplicates() -> Result<()> {
-        let mut ib: Inbound = serde_json::from_value(json!({"protocol":"wireguard","port":51820,"remark":"v6"}))?;
+        let mut ib: Inbound =
+            serde_json::from_value(json!({"protocol":"wireguard","port":51820,"remark":"v6"}))?;
         ib.protocol_settings.wg_server_addresses = vec!["fd77:1::beef:1/128".into()];
         let mut peers = Vec::new();
         for host in 2..=254 {
             let ips = next_wg_peer_ips(&ib, &peers)?;
             assert_eq!(ips, format!("fd77:1::beef:{host:x}/128"));
-            peers.push(ClientRecord { wg_allowed_ips: ips, ..Default::default() });
+            peers.push(ClientRecord {
+                wg_allowed_ips: ips,
+                ..Default::default()
+            });
         }
         assert!(next_wg_peer_ips(&ib, &peers).is_err());
         Ok(())
@@ -2946,7 +4090,7 @@ mod tests {
     fn subscription_counts_include_only_enabled_nodes() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let db = Database::open(&dir.path().join("panel.db"), dir.path())?;
-        db.conn.lock().execute_batch(
+        db.backend.execute_batch(
             "INSERT INTO subscriptions(sub_id, token, name, enable, created_at)
              VALUES ('aLl','all-token','',1,0), ('*','star-token','',1,0),
                     ('team','team-token','',0,0), ('TEAM','upper-token','',1,0);
@@ -2964,7 +4108,7 @@ mod tests {
             .map(|(_, n)| n)
             .collect();
         assert_eq!(counts, [0, 3, 3, 2, 0]);
-        db.conn.lock().execute("DELETE FROM clients", [])?;
+        db.backend.execute("DELETE FROM clients", sql_params![])?;
         assert!(db.subscriptions_with_counts()?.iter().all(|(_, n)| *n == 0));
         Ok(())
     }
@@ -2980,9 +4124,10 @@ mod tests {
         db.set_setting_kv("clash_api_secret", "changed")?;
         db.set_setting_kv("clash_api_addr", "")?;
         assert_eq!(db.clash_api_settings()?, (String::new(), "changed".into()));
-        db.conn
-            .lock()
-            .execute("DELETE FROM settings WHERE key='clash_api_addr'", [])?;
+        db.backend.execute(
+            "DELETE FROM settings WHERE key='clash_api_addr'",
+            sql_params![],
+        )?;
         drop(db);
         let reopened = Database::open(&file, dir.path())?;
         assert_eq!(reopened.clash_api_settings()?, (addr, "changed".into()));
@@ -3001,7 +4146,7 @@ mod tests {
                 "inbounds_enabled": 0, "clients_total": 0
             })
         );
-        db.conn.lock().execute_batch(
+        db.backend.execute_batch(
             "INSERT INTO inbounds
                (id, tag, remark, port, enable, protocol, protocol_settings, stream_settings,
                 up_bytes, down_bytes, total_quota_bytes, expiry_time, created_at, updated_at)
@@ -3062,18 +4207,474 @@ mod tests {
         assert!(!db.verify_cluster_api_token(&format!("{tok}x")));
         assert!(!db.verify_cluster_api_token(""));
 
-        // Deleting the token row distinguishes missing key (Ok(None)) from SQLite error
-        db.conn
-            .lock()
-            .execute("DELETE FROM settings WHERE key = 'cluster_api_token'", [])?;
+        // Deleting the token row distinguishes missing key (Ok(None)) from DB error
+        db.backend.execute(
+            "DELETE FROM settings WHERE key = 'cluster_api_token'",
+            sql_params![],
+        )?;
         assert_eq!(db.get_cluster_api_token()?, None);
         assert!(!db.verify_cluster_api_token(&tok));
 
-        // Real SQLite error must propagate as Err instead of being swallowed into empty defaults
-        db.conn.lock().execute_batch("DROP TABLE settings;")?;
+        // Real database error must propagate as Err instead of being swallowed into empty defaults
+        db.backend.execute_batch("DROP TABLE settings;")?;
         assert!(db.get_cluster_api_token().is_err());
         assert!(db.get_cluster_local_config().is_err());
         assert!(!db.verify_cluster_api_token(&tok));
+        Ok(())
+    }
+
+    /// RAII guard that creates an isolated temporary PostgreSQL database for integration tests
+    /// and ALWAYS drops only that temporary database on exit (never touching existing databases).
+    struct TempPgDb {
+        admin_url: String,
+        db_name: String,
+        test_url: String,
+    }
+
+    impl TempPgDb {
+        fn create(base_url: &str) -> Result<Self> {
+            let mut admin_parsed = url::Url::parse(base_url)
+                .with_context(|| format!("invalid PostgreSQL URL: {base_url}"))?;
+            admin_parsed.set_path("/postgres");
+            let admin_url = admin_parsed.to_string();
+
+            let db_name = format!(
+                "shoes_panel_test_{}",
+                generate_random_alnum(10).to_ascii_lowercase()
+            );
+            let admin = SqlBackend::open_postgres(&admin_url)?;
+            admin.execute_batch(&format!("CREATE DATABASE \"{db_name}\";"))?;
+
+            let mut test_parsed = admin_parsed;
+            test_parsed.set_path(&format!("/{db_name}"));
+            let test_url = test_parsed.to_string();
+            Ok(Self {
+                admin_url,
+                db_name,
+                test_url,
+            })
+        }
+    }
+
+    impl Drop for TempPgDb {
+        fn drop(&mut self) {
+            if let Ok(admin) = SqlBackend::open_postgres(&self.admin_url) {
+                let _ = admin.execute(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = ?1 AND pid <> pg_backend_pid()",
+                    sql_params![self.db_name.clone()],
+                );
+                let _ = admin.execute_batch(&format!("DROP DATABASE IF EXISTS \"{}\";", self.db_name));
+            }
+        }
+    }
+
+    /// Full end-to-end PostgreSQL integration test covering schema, auth, 2FA, inbounds, clients,
+    /// port ranges (including 10,000-row EXPLAIN ANALYZE), batch expiry/reset, rollback, batched
+    /// traffic accounting, subscriptions, certs, outbound/routing/DNS/rules, cluster nodes,
+    /// dedicated streaming `.db` backup & restore, and transparent read reconnect.
+    ///
+    /// Always creates & drops its own isolated `shoes_panel_test_*` database; never alters existing DBs.
+    /// Run with:
+    /// `TEST_POSTGRES_URL="postgres://postgres:123@127.0.0.1:5432/postgres" cargo test --locked postgres_full_suite -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn postgres_full_suite() -> Result<()> {
+        let base_url = std::env::var("TEST_POSTGRES_URL")
+            .unwrap_or_else(|_| "postgres://postgres:123@127.0.0.1:5432/postgres".to_string());
+        let temp_pg = TempPgDb::create(&base_url)?;
+        let url = temp_pg.test_url.clone();
+        let dir = tempfile::tempdir()?;
+
+        // 1. Fresh open & idempotent reopen
+        let db = Database::open_postgres(&url, dir.path())?;
+        assert_eq!(db.kind(), DbKind::Postgres);
+        assert!(db.display_target().contains("***"));
+        assert!(db.is_default_credentials());
+        assert!(db.verify_user("admin", "admin")?);
+
+        // Reopen on existing schema (idempotent DDL + migrations)
+        let db = Database::open_postgres(&url, dir.path())?;
+        assert_eq!(db.get_admin_username()?, "admin");
+
+        // 2. Auth + 2FA TOTP + Recovery codes
+        db.update_credentials(Some("admin"), "pgadmin", "pgpass123")?;
+        assert!(!db.is_default_credentials());
+        assert!(db.verify_user("pgadmin", "pgpass123")?);
+        let (secret, uri, account) = db.begin_totp_setup()?;
+        assert_eq!(account, "pgadmin");
+        assert!(uri.starts_with("otpauth://totp/"));
+        let step = Utc::now().timestamp().div_euclid(30) as u64;
+        let code = crate::totp::format_totp_code(crate::totp::compute_totp_at_step(
+            &crate::totp::decode_base32(&secret)?,
+            step,
+        ));
+        let recovery = db.enable_totp("pgpass123", &code)?;
+        assert_eq!(recovery.len(), 8);
+        assert_eq!(db.get_totp_status()?, (true, 8));
+        // Replay guard rejects same step
+        assert_eq!(db.verify_login_totp(&code)?, TotpVerifyOutcome::Invalid);
+        // Recovery code succeeds and decrements remaining count
+        assert_eq!(
+            db.verify_login_totp(&recovery[0])?,
+            TotpVerifyOutcome::ValidRecovery { remaining: 7 }
+        );
+        assert_eq!(db.get_totp_status()?, (true, 7));
+        assert!(db.disable_totp_force_cli()?);
+        assert_eq!(db.get_totp_status()?, (false, 0));
+
+        // 3. Settings + Clash API + Subscription Template
+        let mut settings = db.get_settings()?;
+        settings.public_host = "pg.example.com".into();
+        settings.tg_bot.interactive_enabled = true;
+        db.save_settings(&settings)?;
+        assert_eq!(db.get_settings()?.public_host, "pg.example.com");
+        assert!(db.get_settings()?.tg_bot.interactive_enabled);
+        let (clash_addr, clash_sec) = db.clash_api_settings()?;
+        assert_eq!(clash_addr, "127.0.0.1:19090");
+        assert!(!clash_sec.is_empty());
+
+        // 4. Inbounds + Multi-User Clients + Port Ranges + Conflict + Rollback
+        let mut ib = db.create_inbound(serde_json::from_value(json!({
+            "protocol": "anytls",
+            "remark": "pg-anytls",
+            "port": 25000,
+            "clients": [
+                {"name": "alice", "sub_id": "team", "total_quota_bytes": 5000},
+                {"name": "bob", "sub_id": "default", "expiry_time": 1_800_000_000_000i64}
+            ]
+        }))?)?;
+        assert_eq!(ib.clients.len(), 2);
+        let alice_id = ib.clients[0].id;
+        db.backend.execute(
+            "UPDATE clients SET up_bytes = 111, down_bytes = 222 WHERE id = ?1",
+            sql_params![alice_id],
+        )?;
+        ib.remark = "pg-anytls-v2".into();
+        let saved = db.update_inbound(ib.id, ib)?;
+        assert_eq!(saved.clients[0].up_bytes, 111);
+        assert_eq!(saved.clients[0].down_bytes, 222);
+
+        // Add & update & delete client
+        let with_charlie = db.add_client(
+            saved.id,
+            ClientRecord {
+                name: "charlie".into(),
+                password: "secret".into(),
+                sub_id: "team".into(),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(with_charlie.clients.len(), 3);
+        let charlie_id = with_charlie.clients[2].id;
+        let after_del = db.delete_client(charlie_id)?;
+        assert_eq!(after_del.clients.len(), 2);
+
+        // Delete + undo_config_deletion (tests RETURNING * + sequence sync on PG!)
+        let del = db.delete_config_rows(ConfigTable::Inbounds, &[saved.id])?;
+        assert_eq!(del.affected, 1);
+        assert!(db.get_inbound(saved.id)?.is_none());
+        db.undo_config_deletion(del)?;
+        assert_eq!(db.get_inbound(saved.id)?.unwrap().clients.len(), 2);
+
+        // Port hopping range reservation & conflict detection
+        let mut hop = db.create_inbound(serde_json::from_value(json!({
+            "protocol": "hysteria2",
+            "remark": "pg-hop",
+            "port": 26000,
+            "protocol_settings": {"port_range": "26000-26005,26010"}
+        }))?)?;
+        assert_eq!(db.next_available_port(26002)?, 26006);
+        db.assign_inbound_port(&mut hop, 26001, false)?;
+        // Shifting 26000-26005 to 26006-26011 would collide with reserved port 26010,
+        // so the entire range shifts cleanly past 26010 -> 26011-26016,26021.
+        assert_eq!(hop.port, 26011);
+        assert_eq!(hop.protocol_settings.port_range, "26011-26016,26021");
+
+        // Batch extend expiry (tests portable CASE without SQLite scalar MIN/MAX!)
+        assert_eq!(
+            db.batch_extend_inbounds_expiry(&[saved.id], Some(30), None, true, true)?,
+            1
+        );
+        let extended = db.get_inbound(saved.id)?.unwrap();
+        assert!(extended.expiry_time > Utc::now().timestamp_millis());
+        assert!(extended.clients[0].expiry_time > Utc::now().timestamp_millis());
+
+        // 5. Traffic accounting, daily_traffic, core_history, totals, quotas
+        let today = chrono::Local::now().date_naive().format("%Y-%m-%d").to_string();
+        db.add_traffic_deltas(
+            &HashMap::from([(saved.tag.clone(), (1000, 2000))]),
+            Some((&today, 1000, 2000)),
+        )?;
+        db.add_traffic_deltas(
+            &HashMap::from([(saved.tag.clone(), (500, 500))]),
+            Some((&today, 500, 500)),
+        )?;
+        let totals = db.inbound_totals()?;
+        assert_eq!((totals.up_bytes, totals.down_bytes, totals.inbounds_total), (1500, 2500, 2));
+        let daily = db.daily_traffic()?;
+        assert_eq!(daily.len(), 30);
+        assert_eq!(daily[29]["up"], json!(1500));
+        assert_eq!(daily[29]["down"], json!(2500));
+
+        let minute_ts = Utc::now().timestamp_millis() / 60_000 * 60_000;
+        db.save_core_minute(minute_ts, json!({"time": minute_ts, "cpu": 42}))?;
+        db.record_core_event("pg-test");
+        let hist = db.core_history()?;
+        assert_eq!(hist["minutes"].as_array().unwrap().len(), 1);
+        assert_eq!(hist["events"][0]["kind"], json!("pg-test"));
+
+        // 6. Subscriptions with counts (including case-insensitive 'all' + CAST(SUM AS BIGINT))
+        db.save_subscription(serde_json::from_value(json!({
+            "sub_id": "All",
+            "token": "",
+            "name": "All Nodes",
+            "enable": true,
+            "include_cluster": true
+        }))?)?;
+        let subs = db.subscriptions_with_counts()?;
+        let all_sub = subs.iter().find(|(s, _)| s.sub_id == "All").unwrap();
+        assert!(all_sub.1 >= 3);
+
+        // 7. Certs, Outbound Groups, Routing Rules, DNS Groups, Rule Source Groups, Cluster Nodes
+        let cert = db.save_certificate(serde_json::from_value(json!({
+            "name": "pg-cert",
+            "cert_type": "file",
+            "cert_file": "/tmp/a.crt",
+            "key_file": "/tmp/a.key"
+        }))?)?;
+        db.restore_certificate(&cert)?;
+
+        let og = db.save_outbound_group(serde_json::from_value(json!({
+            "name": "pg-out",
+            "enable": true,
+            "group_type": "selector"
+        }))?)?;
+        assert_eq!(db.list_outbound_groups()?.len(), 1);
+        assert_eq!(og.name, "pg-out");
+
+        let rr = db.save_routing_rule(RoutingRuleRecord {
+            priority: 10,
+            enable: true,
+            match_type: "domain_suffix".into(),
+            match_value: "example.com".into(),
+            action: "allow".into(),
+            outbound: "direct".into(),
+            ..Default::default()
+        })?;
+        assert_eq!(rr.priority, 10);
+
+        let dns = db.save_dns_group(serde_json::from_value(json!({
+            "name": "pg-dns",
+            "enable": true
+        }))?)?;
+        assert_eq!(dns.name, "pg-dns");
+
+        let rs = db.save_rule_source_group(serde_json::from_value(json!({
+            "name": "pg-rules",
+            "enable": true
+        }))?)?;
+        assert_eq!(rs.name, "pg-rules");
+
+        let cn = db.save_cluster_node(serde_json::from_value(json!({
+            "name": "SG-01",
+            "api_url": "https://sg.example.com:54321",
+            "api_token": "sp_secret_token_123",
+            "enable": true,
+            "include_in_sub": true
+        }))?)?;
+        assert_eq!(cn.name, "SG-01");
+        let local_tok = db.rotate_cluster_api_token()?;
+        assert!(db.verify_cluster_api_token(&local_tok));
+
+        // 8. Cross-engine `.db` Backup & Restore (PG -> portable SQLite .db -> PG + sequence sync!)
+        let pg_snapshot_bytes = db.backup_snapshot()?;
+        assert!(pg_snapshot_bytes.starts_with(b"SQLite format 3\0"));
+
+        // Verify exported snapshot opens cleanly in SQLite with identical state
+        let sqlite_path = dir.path().join("from-pg.db");
+        std::fs::write(&sqlite_path, &pg_snapshot_bytes)?;
+        let sqlite_db = Database::open(&sqlite_path, dir.path())?;
+        assert_eq!(sqlite_db.get_settings()?.public_host, "pg.example.com");
+        assert_eq!(sqlite_db.list_inbounds()?.len(), 2);
+        assert_eq!(sqlite_db.list_cluster_nodes()?.len(), 1);
+
+        // Mutate PG, then restore the portable `.db` snapshot back into PG
+        db.set_setting_kv("public_host", "mutated.example.com")?;
+        db.delete_inbound(saved.id)?;
+        assert_eq!(db.list_inbounds()?.len(), 1);
+
+        let pre_name = db.restore_from_bytes(&pg_snapshot_bytes)?;
+        assert!(dir.path().join("backups").join(pre_name).is_file());
+        assert_eq!(db.get_settings()?.public_host, "pg.example.com");
+        assert_eq!(db.list_inbounds()?.len(), 2);
+
+        // Crucial: verify BIGSERIAL sequences were synced after restore so new inserts succeed!
+        let post_restore_ib = db.create_inbound(serde_json::from_value(json!({
+            "protocol": "vless",
+            "remark": "after-restore",
+            "port": 27000
+        }))?)?;
+        assert!(post_restore_ib.id > saved.id);
+        assert_eq!(db.list_inbounds()?.len(), 3);
+
+        // 9. Performance & reliability checks:
+        // (a) Prepared statement cache populated and reused without growing on repeated hot queries
+        let cache_before = db.backend.pg_stmt_cache_len();
+        assert!(cache_before > 0, "expected PG prepared statement cache to be populated");
+        for _ in 0..20 {
+            let _ = db.inbound_totals()?;
+            let _ = db.verify_cluster_api_token(&local_tok);
+        }
+        assert!(
+            db.backend.pg_stmt_cache_len() <= cache_before + 2,
+            "repeated queries should hit statement cache instead of growing unboundedly"
+        );
+
+        // (b) Selective partial index idx_inbounds_port_range exists and old idx_inbounds_range is dropped
+        let idx_count = db
+            .backend
+            .query_one(
+                "SELECT COUNT(*) FROM pg_indexes WHERE tablename = 'inbounds' AND indexname = 'idx_inbounds_port_range'",
+                sql_params![],
+            )?
+            .get_i64(0)?;
+        assert_eq!(idx_count, 1);
+
+        // (c) Transparent auto-reconnect + retry for strictly read-only queries & BEGIN
+        let pid = db
+            .backend
+            .query_one("SELECT pg_backend_pid()", sql_params![])?
+            .get_i64(0)?;
+        let killer = SqlBackend::open_postgres(&url)?;
+        let _ = killer.query_one("SELECT pg_terminate_backend(?1)", sql_params![pid])?;
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        // Read-only SELECT and read_transaction (REPEATABLE READ READ ONLY) transparently reconnect
+        assert!(db.verify_cluster_api_token(&local_tok));
+        assert_eq!(db.list_inbounds()?.len(), 3);
+        let new_pid = db
+            .backend
+            .query_one("SELECT pg_backend_pid()", sql_params![])?
+            .get_i64(0)?;
+        assert_ne!(pid, new_pid);
+        drop(killer);
+
+        // (d) Chunked bulk batch operations (enable, reset, delete) + 120-client streaming backup/restore
+        let all_ids: Vec<i64> = db.list_inbounds()?.into_iter().map(|i| i.id).collect();
+        assert_eq!(db.batch_set_inbounds_enable(&all_ids, false)?, all_ids.len());
+        assert_eq!(db.inbound_totals()?.inbounds_enabled, 0);
+        assert_eq!(db.batch_set_inbounds_enable(&all_ids, true)?, all_ids.len());
+        assert_eq!(db.batch_reset_inbounds_traffic(&all_ids)?, all_ids.len());
+        assert_eq!(db.inbound_totals()?.up_bytes, 0);
+
+        // Batched multi-inbound traffic deltas (single UPDATE ... FROM (VALUES ...))
+        let mut multi_deltas = HashMap::new();
+        for ib_item in db.list_inbounds()? {
+            multi_deltas.insert(ib_item.tag, (123u64, 456u64));
+        }
+        db.add_traffic_deltas(&multi_deltas, Some((&today, 369, 1368)))?;
+        let totals_after_batch = db.inbound_totals()?;
+        assert_eq!(totals_after_batch.up_bytes, 369);
+        assert_eq!(totals_after_batch.down_bytes, 1368);
+
+        let bulk_clients: Vec<serde_json::Value> = (0..120)
+            .map(|i| json!({"name": format!("bulk-user-{i}"), "password": format!("pw-{i}")}))
+            .collect();
+        let bulk_ib = db.create_inbound(serde_json::from_value(json!({
+            "protocol": "anytls",
+            "remark": "bulk-120",
+            "port": 27100,
+            "clients": bulk_clients
+        }))?)?;
+        assert_eq!(bulk_ib.clients.len(), 120);
+
+        let t0 = std::time::Instant::now();
+        let big_snap = db.backup_snapshot()?;
+        let t_backup = t0.elapsed();
+        let t1 = std::time::Instant::now();
+        let _ = db.restore_from_bytes(&big_snap)?;
+        let t_restore = t1.elapsed();
+        println!(
+            "PG 18.6 dedicated streaming 120-client snapshot: backup={:?}, restore={:?}, stmt_cache={}",
+            t_backup,
+            t_restore,
+            db.backend.pg_stmt_cache_len()
+        );
+        assert_eq!(db.get_inbound(bulk_ib.id)?.unwrap().clients.len(), 120);
+        assert_eq!(db.batch_delete_inbounds(&[bulk_ib.id])?, 1);
+
+        // (e) Real 10,000-row EXPLAIN ANALYZE proving selective non-empty port_range index scan
+        db.backend.execute_batch(
+            "DELETE FROM inbounds;
+             INSERT INTO inbounds (
+                 tag, remark, enable, listen, port, protocol, protocol_settings, stream_settings,
+                 up_bytes, down_bytes, total_quota_bytes, expiry_time, auto_reset_day,
+                 last_reset_month, created_at, updated_at
+             )
+             SELECT
+                 'bench-' || g,
+                 'bench-' || g,
+                 1,
+                 '0.0.0.0',
+                 30000 + (g % 30000),
+                 'vless',
+                 CASE WHEN g <= 10
+                      THEN '{\"port_range\":\"' || (40000 + g * 10) || '-' || (40005 + g * 10) || '\"}'
+                      ELSE '{\"port_range\":\"\"}' END,
+                 '{}',
+                 0, 0, 0, 0, 0, '', 0, 0
+             FROM generate_series(1, 10000) AS g;
+             ANALYZE inbounds;",
+        )?;
+        let plan_rows = db.backend.query_all(
+            &format!(
+                "EXPLAIN (ANALYZE, FORMAT TEXT) SELECT port, COALESCE(NULLIF(protocol_settings, '')::jsonb ->> 'port_range', '') FROM inbounds WHERE {HAS_PORT_RANGE_PG}"
+            ),
+            sql_params![],
+        )?;
+        let plan_text: String = plan_rows
+            .into_iter()
+            .map(|r| r.get_string(0).unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n");
+        println!("PG 18.6 10k-row port_range EXPLAIN ANALYZE:\n{plan_text}");
+        assert!(
+            plan_text.contains("idx_inbounds_port_range"),
+            "expected planner to use selective idx_inbounds_port_range on 10k rows, got:\n{plan_text}"
+        );
+        assert!(
+            plan_text.contains("rows=10"),
+            "expected exactly 10 non-empty port_range rows scanned, got:\n{plan_text}"
+        );
+        // Also verify port-conflict UNION query uses BOTH idx_inbounds_port AND idx_inbounds_port_range (zero Seq Scan)
+        let conflict_plan_rows = db.backend.query_all(
+            &format!(
+                "EXPLAIN (ANALYZE, FORMAT TEXT)
+                 SELECT id, remark, listen, protocol, protocol_settings, stream_settings, port
+                 FROM inbounds WHERE port BETWEEN ?1 AND ?2
+                 UNION
+                 SELECT id, remark, listen, protocol, protocol_settings, stream_settings, port
+                 FROM inbounds WHERE {HAS_PORT_RANGE_PG}"
+            ),
+            sql_params![30500i64, 30500i64],
+        )?;
+        let conflict_plan_text: String = conflict_plan_rows
+            .into_iter()
+            .map(|r| r.get_string(0).unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n");
+        println!("PG 18.6 10k-row check_port_conflict UNION EXPLAIN ANALYZE:\n{conflict_plan_text}");
+        assert!(
+            conflict_plan_text.contains("idx_inbounds_port")
+                && conflict_plan_text.contains("idx_inbounds_port_range")
+                && !conflict_plan_text.contains("Seq Scan"),
+            "expected pure Index Scans (no Seq Scan) on 10k rows, got:\n{conflict_plan_text}"
+        );
+        let reserved = db.reserved_range_ports()?;
+        // 10 inbounds * (1 primary port + 6 ports in range) = 70 distinct reserved ports
+        assert_eq!(reserved.len(), 70);
+
+        // Drop `db` before `temp_pg` drops so the isolated temp database closes cleanly
+        drop(db);
         Ok(())
     }
 }

@@ -227,6 +227,15 @@ pub fn build_inner_router(state: Arc<AppState>) -> Router {
         .route("/settings", get(api_get_settings).put(api_save_settings))
         .route("/settings/public-host", post(api_set_public_host))
         .route("/settings/password", post(api_change_password))
+        .route("/settings/totp/status", get(api_totp_status))
+        .route("/settings/totp/setup", post(api_totp_setup))
+        .route("/settings/totp/enable", post(api_totp_enable))
+        .route("/settings/totp/disable", post(api_totp_disable))
+        .route(
+            "/settings/totp/regenerate-recovery",
+            post(api_totp_regenerate_recovery),
+        )
+        .route("/settings/tg-notify-test", post(api_tg_notify_test))
         .route("/settings/backup-db", get(api_backup_db))
         .route("/settings/restore-db", post(api_restore_db))
         .route("/settings/backups", get(api_list_backups))
@@ -323,16 +332,34 @@ fn resolve_share_host(
 
 // ==================== Auth Handlers ====================
 
+fn extract_client_ip(headers: &HeaderMap) -> String {
+    for hdr in ["x-forwarded-for", "x-real-ip", "cf-connecting-ip"] {
+        if let Some(val) = headers.get(hdr).and_then(|v| v.to_str().ok()) {
+            let first = val.split(',').next().unwrap_or("").trim();
+            if !first.is_empty() {
+                return first.chars().take(64).collect();
+            }
+        }
+    }
+    "direct".to_string()
+}
+
 #[derive(Deserialize)]
 struct LoginReq {
     username: String,
     password: String,
+    #[serde(default)]
+    totp_code: String,
 }
 
 async fn api_login(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(req): Json<LoginReq>,
 ) -> Result<Response, (StatusCode, Json<Value>)> {
+    let client_ip = extract_client_ip(&headers);
+    let user_trimmed = req.username.trim();
+
     if let Some(wait_secs) = state.login_guard.check_locked() {
         return Err(err_json(
             StatusCode::TOO_MANY_REQUESTS,
@@ -341,13 +368,20 @@ async fn api_login(
     }
     let valid = state
         .db
-        .verify_user(req.username.trim(), &req.password)
+        .verify_user(user_trimmed, &req.password)
         .map_err(internal_err)?;
     if !valid {
-        if let Some(lock_secs) = state.login_guard.record_failure() {
+        let lock_secs = state.login_guard.record_failure();
+        state.telegram.notify_login_failure(
+            user_trimmed,
+            &client_ip,
+            "用户名或密码错误",
+            lock_secs,
+        );
+        if let Some(secs) = lock_secs {
             return Err(err_json(
                 StatusCode::TOO_MANY_REQUESTS,
-                format!("Too many failed login attempts. Locked for {lock_secs}s."),
+                format!("Too many failed login attempts. Locked for {secs}s."),
             ));
         }
         return Err(err_json(
@@ -355,13 +389,64 @@ async fn api_login(
             "Invalid username or password",
         ));
     }
+
+    let (totp_enabled, _) = state.db.get_totp_status().map_err(internal_err)?;
+    let mut recovery_used = false;
+    let mut recovery_remaining: Option<usize> = None;
+    let auth_detail = if totp_enabled {
+        if req.totp_code.trim().is_empty() {
+            // Step 1 passed; prompt frontend for 2FA code without issuing a session or penalizing LoginGuard
+            return Ok(Json(json!({
+                "ok": true,
+                "data": {
+                    "totp_required": true
+                }
+            }))
+            .into_response());
+        }
+        match state.db.verify_login_totp(&req.totp_code).map_err(internal_err)? {
+            crate::totp::TotpVerifyOutcome::NotEnabled => "账号密码".to_string(),
+            crate::totp::TotpVerifyOutcome::ValidTotp => "密码 + 2FA 动态口令".to_string(),
+            crate::totp::TotpVerifyOutcome::ValidRecovery { remaining } => {
+                recovery_used = true;
+                recovery_remaining = Some(remaining);
+                format!("密码 + 应急恢复码 (剩余 {remaining} 个)")
+            }
+            crate::totp::TotpVerifyOutcome::Invalid => {
+                let lock_secs = state.login_guard.record_failure();
+                state.telegram.notify_login_failure(
+                    user_trimmed,
+                    &client_ip,
+                    "二步验证码 (2FA) 错误",
+                    lock_secs,
+                );
+                if let Some(secs) = lock_secs {
+                    return Err(err_json(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        format!("Too many failed login attempts. Locked for {secs}s."),
+                    ));
+                }
+                return Err(err_json(
+                    StatusCode::UNAUTHORIZED,
+                    "Invalid 2FA verification code",
+                ));
+            }
+        }
+    } else {
+        "账号密码".to_string()
+    };
+
     state.login_guard.record_success();
+    state
+        .telegram
+        .notify_login_success(user_trimmed, &client_ip, &auth_detail);
+
     let ttl = state
         .db
         .get_settings()
         .map(|s| s.session_ttl_hours)
         .unwrap_or(168);
-    let token = state.sessions.create_session(req.username.trim(), ttl);
+    let token = state.sessions.create_session(user_trimmed, ttl);
     let max_age = ttl.saturating_mul(3600);
     let secure_attr = if state.listener_scheme == "https" {
         "; Secure"
@@ -375,9 +460,12 @@ async fn api_login(
         "ok": true,
         "data": {
             "token": token,
-            "username": req.username.trim(),
+            "username": user_trimmed,
             "default_credentials": state.db.is_default_credentials(),
-            "https_enabled": state.listener_scheme == "https"
+            "https_enabled": state.listener_scheme == "https",
+            "totp_enabled": totp_enabled,
+            "recovery_code_used": recovery_used,
+            "recovery_codes_remaining": recovery_remaining,
         }
     }))
     .into_response();
@@ -2772,13 +2860,19 @@ async fn api_get_settings(State(state): State<Arc<AppState>>, headers: HeaderMap
     let s = state.db.get_settings().map_err(internal_err)?;
     let username = state.db.get_admin_username().unwrap_or_else(|_| "admin".to_string());
     let effective_host = resolve_share_host(&state, &s, &headers, None);
+    let (totp_enabled, totp_recovery_remaining) =
+        state.db.get_totp_status().unwrap_or((false, 0));
     ok_json(json!({
         "settings": s,
         "admin_username": username,
         "effective_share_host": effective_host,
         "detected_public_ip": state.get_detected_public_ip(),
         "listener_scheme": state.listener_scheme,
-        "default_credentials": state.db.is_default_credentials()
+        "default_credentials": state.db.is_default_credentials(),
+        "totp_enabled": totp_enabled,
+        "totp_recovery_remaining": totp_recovery_remaining,
+        "db_driver": state.db.kind().as_str(),
+        "db_target": state.db.display_target(),
     }))
 }
 
@@ -2808,12 +2902,76 @@ async fn api_save_settings(
         let _operation = state.proc_mgr.operation.lock().await;
         state.proc_mgr.apply_settings(&s).await?;
         state.set_base_path(&s.panel_base_path);
+        state.telegram.notify_settings_changed();
         state.db.get_settings()
     })
     .await
     .map_err(internal_err)?
     .map_err(|e| bad_req(format!("{e:#}")))?;
     ok_json(saved)
+}
+
+async fn api_totp_status(State(state): State<Arc<AppState>>) -> ApiResult {
+    let (enabled, recovery_codes_remaining) =
+        state.db.get_totp_status().map_err(internal_err)?;
+    ok_json(json!({
+        "enabled": enabled,
+        "recovery_codes_remaining": recovery_codes_remaining,
+    }))
+}
+
+async fn api_totp_setup(State(state): State<Arc<AppState>>) -> ApiResult {
+    let (secret, otpauth_uri, account) = state.db.begin_totp_setup().map_err(internal_err)?;
+    ok_json(json!({
+        "secret": secret,
+        "otpauth_uri": otpauth_uri,
+        "issuer": "ShoesPanel",
+        "account": account,
+    }))
+}
+
+#[derive(Deserialize)]
+struct TotpVerifyActionReq {
+    current_password: String,
+    code: String,
+}
+
+async fn api_totp_enable(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<TotpVerifyActionReq>,
+) -> ApiResult {
+    let recovery_codes = state
+        .db
+        .enable_totp(&req.current_password, &req.code)
+        .map_err(bad_req)?;
+    ok_json(json!({
+        "enabled": true,
+        "recovery_codes": recovery_codes,
+    }))
+}
+
+async fn api_totp_disable(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<TotpVerifyActionReq>,
+) -> ApiResult {
+    state
+        .db
+        .disable_totp_authenticated(&req.current_password, &req.code)
+        .map_err(bad_req)?;
+    ok_json(json!({ "enabled": false }))
+}
+
+async fn api_totp_regenerate_recovery(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<TotpVerifyActionReq>,
+) -> ApiResult {
+    let recovery_codes = state
+        .db
+        .regenerate_totp_recovery_codes(&req.current_password, &req.code)
+        .map_err(bad_req)?;
+    ok_json(json!({
+        "recovery_codes": recovery_codes,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -2947,8 +3105,13 @@ async fn api_backup_now(
             state.get_detected_public_ip()
         };
         let caption = build_backup_caption(&state.db, &host);
+        let base_opt = if settings.tg_bot.api_base_url.trim().is_empty() {
+            None
+        } else {
+            Some(settings.tg_bot.api_base_url.as_str())
+        };
         tg_sent = send_backup_to_telegram(
-            None,
+            base_opt,
             &settings.tg_bot_token,
             &settings.tg_chat_id,
             &entry.filename,
@@ -2971,6 +3134,8 @@ struct TgBackupTestReq {
     tg_bot_token: String,
     #[serde(default)]
     tg_chat_id: String,
+    #[serde(default)]
+    api_base_url: String,
 }
 
 async fn api_backup_tg_test(
@@ -2988,6 +3153,13 @@ async fn api_backup_tg_test(
     } else {
         settings.tg_chat_id.trim().to_string()
     };
+    let api_base = if !req.api_base_url.trim().is_empty() {
+        Some(req.api_base_url.trim().to_string())
+    } else if !settings.tg_bot.api_base_url.trim().is_empty() {
+        Some(settings.tg_bot.api_base_url.trim().to_string())
+    } else {
+        None
+    };
     let db = state.db.clone();
     let bytes = tokio::task::spawn_blocking(move || db.backup_snapshot())
         .await
@@ -3003,10 +3175,48 @@ async fn api_backup_tg_test(
         state.get_detected_public_ip()
     };
     let caption = build_backup_caption(&state.db, &host);
-    let sent = send_backup_to_telegram(None, &token, &chat_id, &filename, &bytes, &caption)
+    let sent = send_backup_to_telegram(
+        api_base.as_deref(),
+        &token,
+        &chat_id,
+        &filename,
+        &bytes,
+        &caption,
+    )
+    .await
+    .map_err(bad_req)?;
+    ok_json(json!({ "sent_chats": sent, "filename": filename }))
+}
+
+async fn api_tg_notify_test(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<TgBackupTestReq>,
+) -> ApiResult {
+    let settings = state.db.get_settings().map_err(internal_err)?;
+    let token = if !req.tg_bot_token.trim().is_empty() {
+        req.tg_bot_token.trim()
+    } else {
+        settings.tg_bot_token.trim()
+    };
+    let chat_id = if !req.tg_chat_id.trim().is_empty() {
+        req.tg_chat_id.trim()
+    } else {
+        settings.tg_chat_id.trim()
+    };
+    let api_base = if !req.api_base_url.trim().is_empty() {
+        req.api_base_url.trim()
+    } else {
+        settings.tg_bot.api_base_url.trim()
+    };
+    let (bot_username, sent_chats) = state
+        .telegram
+        .test_bot_notification(token, chat_id, api_base)
         .await
         .map_err(bad_req)?;
-    ok_json(json!({ "sent_chats": sent, "filename": filename }))
+    ok_json(json!({
+        "bot_username": bot_username,
+        "sent_chats": sent_chats,
+    }))
 }
 
 async fn api_download_local_backup(
@@ -3635,5 +3845,412 @@ async fn cluster_federation_and_regional_aggregated_subscription_e2e() -> anyhow
 
     hk_srv.abort();
     jp_srv.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn totp_2fa_and_telegram_alerts_and_interactive_bot_e2e() -> anyhow::Result<()> {
+    use parking_lot::Mutex;
+    use tower::ServiceExt;
+
+    #[derive(Default)]
+    struct MockTgState {
+        sent_messages: Mutex<Vec<(String, String)>>,
+        queued_updates: Mutex<Vec<Value>>,
+    }
+
+    let tg_state = Arc::new(MockTgState::default());
+    let tg_router = {
+        let st_me = tg_state.clone();
+        let st_send = tg_state.clone();
+        let st_upd = tg_state.clone();
+        Router::new()
+            .route(
+                "/bottest_token/getMe",
+                get(move || {
+                    let _ = &st_me;
+                    async move {
+                        Json(json!({
+                            "ok": true,
+                            "result": { "id": 777, "is_bot": true, "username": "shoes_ops_bot" }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/bottest_token/sendMessage",
+                post(move |Json(body): Json<Value>| {
+                    let st = st_send.clone();
+                    async move {
+                        let cid = body["chat_id"]
+                            .as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| body["chat_id"].to_string());
+                        let txt = body["text"].as_str().unwrap_or("").to_string();
+                        st.sent_messages.lock().push((cid, txt));
+                        Json(json!({ "ok": true, "result": { "message_id": 1 } }))
+                    }
+                }),
+            )
+            .route(
+                "/bottest_token/getUpdates",
+                post(move |Json(body): Json<Value>| {
+                    let st = st_upd.clone();
+                    async move {
+                        let offset = body["offset"].as_i64().unwrap_or(0);
+                        let out = {
+                            let mut q = st.queued_updates.lock();
+                            q.retain(|u| u["update_id"].as_i64().unwrap_or(0) >= offset);
+                            q.clone()
+                        };
+                        if out.is_empty() {
+                            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                        }
+                        Json(json!({ "ok": true, "result": out }))
+                    }
+                }),
+            )
+    };
+
+    let tg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let tg_port = tg_listener.local_addr()?.port();
+    let tg_srv = tokio::spawn(async move {
+        let _ = axum::serve(tg_listener, tg_router).await;
+    });
+    let mock_tg_base = format!("http://127.0.0.1:{tg_port}");
+
+    // Set up panel instance with one enabled VLESS inbound and subscription
+    let panel_dir = tempfile::tempdir()?;
+    let db = Arc::new(crate::db::Database::open(
+        &panel_dir.path().join("panel.db"),
+        panel_dir.path(),
+    )?);
+    db.set_setting_kv("public_host", "ops.example.com")?;
+    db.save_cluster_local_identity("Tokyo-Main", "JP", "🇯🇵")?;
+
+    let mut ib = Inbound {
+        id: 0,
+        tag: String::new(),
+        remark: "Tokyo-VIP".to_string(),
+        enable: true,
+        listen: "0.0.0.0".to_string(),
+        port: 23443,
+        protocol: "vless".to_string(),
+        protocol_settings: Default::default(),
+        stream_settings: Default::default(),
+        up_bytes: 0,
+        down_bytes: 0,
+        total_quota_bytes: 10 * 1024 * 1024,
+        expiry_time: 0,
+        auto_reset_day: 0,
+        last_reset_month: String::new(),
+        created_at: 0,
+        updated_at: 0,
+        clients: Vec::new(),
+    };
+    let mut cl = default_client_for_inbound(&ib, 0);
+    cl.uuid = "11111111-2222-3333-4444-555555555555".to_string();
+    ib.clients = vec![cl];
+    let saved_ib = db.create_inbound(ib)?;
+    db.add_traffic_deltas(&HashMap::from([(saved_ib.tag.clone(), (2048u64, 4096u64))]), None)?;
+
+    let mut settings = db.get_settings()?;
+    settings.tg_bot_token = "test_token".to_string();
+    settings.tg_chat_id = "10001".to_string();
+    settings.tg_bot.api_base_url = mock_tg_base.clone();
+    settings.tg_bot.interactive_enabled = true;
+    settings.tg_bot.allow_public_sub_query = true;
+    settings.tg_bot.notify_login_success = true;
+    settings.tg_bot.notify_login_failure = true;
+    settings.tg_bot.notify_cluster_status = true;
+    settings.tg_bot.notify_quota_expiry = true;
+    db.save_settings(&settings)?;
+
+    let proc_mgr = crate::process::ShoesProcessManager::new(db.clone());
+    let monitor = crate::monitor::RuntimeMonitor::new(db.clone(), proc_mgr.clone());
+    let state = AppState::new(db.clone(), proc_mgr, monitor, &settings);
+    let admin_tok = state.sessions.create_session("admin", 1);
+    let app = build_inner_router(state.clone());
+
+    // 1. Test Telegram Bot connectivity & test notification endpoint
+    let tg_test_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/settings/tg-notify-test")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))?,
+        )
+        .await?;
+    assert_eq!(tg_test_resp.status(), StatusCode::OK);
+    let tg_test_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(tg_test_resp.into_body(), 1024 * 1024).await?,
+    )?;
+    assert_eq!(tg_test_json["data"]["bot_username"], "shoes_ops_bot");
+    assert_eq!(tg_test_json["data"]["sent_chats"], 1);
+
+    // 2. Full 2FA (TOTP + Replay Guard + Single-Use Recovery Codes) flow
+    let setup_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/settings/totp/setup")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(setup_resp.status(), StatusCode::OK);
+    let setup_json: Value =
+        serde_json::from_slice(&axum::body::to_bytes(setup_resp.into_body(), 1024 * 1024).await?)?;
+    let secret_b32 = setup_json["data"]["secret"].as_str().unwrap().to_string();
+    assert!(setup_json["data"]["otpauth_uri"]
+        .as_str()
+        .unwrap()
+        .starts_with("otpauth://totp/"));
+
+    // Compute valid 6-digit TOTP code for current step
+    let secret_bytes = crate::totp::decode_base32(&secret_b32)?;
+    let now_step = chrono::Utc::now().timestamp().div_euclid(30) as u64;
+    let valid_code =
+        crate::totp::format_totp_code(crate::totp::compute_totp_at_step(&secret_bytes, now_step));
+
+    let enable_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/settings/totp/enable")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "current_password": "admin", "code": valid_code }).to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(enable_resp.status(), StatusCode::OK);
+    let enable_json: Value =
+        serde_json::from_slice(&axum::body::to_bytes(enable_resp.into_body(), 1024 * 1024).await?)?;
+    let recovery_codes: Vec<String> =
+        serde_json::from_value(enable_json["data"]["recovery_codes"].clone())?;
+    assert_eq!(recovery_codes.len(), 8);
+
+    // Wrong password must fail BEFORE revealing totp_required, and emit login failure alert
+    let bad_pwd_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header("x-forwarded-for", "198.51.100.42")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "username": "admin", "password": "wrong" }).to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(bad_pwd_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Correct password without totp_code returns totp_required: true without issuing a session token
+    let step1_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "username": "admin", "password": "admin" }).to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(step1_resp.status(), StatusCode::OK);
+    let step1_json: Value =
+        serde_json::from_slice(&axum::body::to_bytes(step1_resp.into_body(), 1024 * 1024).await?)?;
+    assert_eq!(step1_json["data"]["totp_required"], true);
+    assert!(step1_json["data"]["token"].is_null());
+
+    // Replaying the exact TOTP step already consumed during enable_totp must be rejected!
+    let replay_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header("x-forwarded-for", "198.51.100.99")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "username": "admin",
+                        "password": "admin",
+                        "totp_code": valid_code
+                    })
+                    .to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(replay_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Single-use recovery code signs in cleanly once, then cannot be reused
+    let rec_login_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header("x-forwarded-for", "203.0.113.7")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "username": "admin",
+                        "password": "admin",
+                        "totp_code": recovery_codes[0]
+                    })
+                    .to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(rec_login_resp.status(), StatusCode::OK);
+    let rec_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(rec_login_resp.into_body(), 1024 * 1024).await?,
+    )?;
+    assert_eq!(rec_json["data"]["recovery_code_used"], true);
+    assert_eq!(rec_json["data"]["recovery_codes_remaining"], 7);
+    assert!(!rec_json["data"]["token"].as_str().unwrap_or("").is_empty());
+
+    let reuse_rec_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "username": "admin",
+                        "password": "admin",
+                        "totp_code": recovery_codes[0]
+                    })
+                    .to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(reuse_rec_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Trigger Cluster Offline -> Recovery & Quota Auto-Disable alerts
+    state.telegram.record_cluster_sync_outcome(
+        42,
+        "🇭🇰 HK-Edge",
+        "http://hk.example.com:54321",
+        false,
+        None,
+        Some("connection refused"),
+    );
+    state.telegram.record_cluster_sync_outcome(
+        42,
+        "🇭🇰 HK-Edge",
+        "http://hk.example.com:54321",
+        false,
+        None,
+        Some("connection refused"),
+    );
+    state.telegram.record_cluster_sync_outcome(
+        42,
+        "🇭🇰 HK-Edge",
+        "http://hk.example.com:54321",
+        true,
+        Some(18),
+        None,
+    );
+    state
+        .telegram
+        .notify_inbounds_auto_disabled(vec![saved_ib.tag.clone()]);
+
+    // 4. Queue interactive Telegram Bot commands (admin /status, /find; stranger /status denied; stranger /sub allowed)
+    let sub_token = db.list_subscriptions()?[0].token.clone();
+    {
+        let mut q = tg_state.queued_updates.lock();
+        q.push(json!({
+            "update_id": 100,
+            "message": { "chat": { "id": 10001 }, "text": "/status@shoes_ops_bot" }
+        }));
+        q.push(json!({
+            "update_id": 101,
+            "message": { "chat": { "id": 10001 }, "text": "/find Tokyo-VIP" }
+        }));
+        q.push(json!({
+            "update_id": 102,
+            "message": { "chat": { "id": 99999 }, "text": "/status" }
+        }));
+        q.push(json!({
+            "update_id": 103,
+            "message": { "chat": { "id": 99999 }, "text": format!("/sub {sub_token}") }
+        }));
+    }
+    state.telegram.notify_settings_changed();
+
+    // Wait briefly for async alert deliveries & bot long-poll cycle
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    loop {
+        let count = tg_state.sent_messages.lock().len();
+        if count >= 9 || std::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let msgs = tg_state.sent_messages.lock().clone();
+    let admin_texts: Vec<&str> = msgs
+        .iter()
+        .filter(|(cid, _)| cid == "10001")
+        .map(|(_, t)| t.as_str())
+        .collect();
+    let public_texts: Vec<&str> = msgs
+        .iter()
+        .filter(|(cid, _)| cid == "99999")
+        .map(|(_, t)| t.as_str())
+        .collect();
+
+    assert!(
+        admin_texts.iter().any(|t| t.contains("面板登录失败告警") && t.contains("198.51.100.42")),
+        "missing login failure alert: {admin_texts:?}"
+    );
+    assert!(
+        admin_texts.iter().any(|t| t.contains("管理员登录成功") && t.contains("203.0.113.7")),
+        "missing login success alert: {admin_texts:?}"
+    );
+    assert!(
+        admin_texts.iter().any(|t| t.contains("集群远程节点离线告警") && t.contains("HK-Edge")),
+        "missing cluster offline alert: {admin_texts:?}"
+    );
+    assert!(
+        admin_texts.iter().any(|t| t.contains("集群远程节点已恢复在线") && t.contains("18 ms")),
+        "missing cluster recovery alert: {admin_texts:?}"
+    );
+    assert!(
+        admin_texts.iter().any(|t| t.contains("节点到期 / 配额耗尽自动停用") && t.contains("Tokyo-VIP")),
+        "missing quota auto-disable alert: {admin_texts:?}"
+    );
+    assert!(
+        admin_texts.iter().any(|t| t.contains("节点运行状态") && t.contains("Tokyo-Main")),
+        "missing /status reply: {admin_texts:?}"
+    );
+    assert!(
+        admin_texts.iter().any(|t| t.contains("搜索结果") && t.contains("Tokyo-VIP")),
+        "missing /find reply: {admin_texts:?}"
+    );
+
+    // Stranger (99999) must ONLY receive the public /sub reply and NEVER receive /status!
+    assert_eq!(public_texts.len(), 1, "public_texts={public_texts:?}");
+    assert!(public_texts[0].contains("订阅用量查询"));
+    assert!(!public_texts[0].contains("CPU 负载"));
+
+    // Emergency SSH CLI force-disable clears 2FA cleanly
+    assert!(db.disable_totp_force_cli()?);
+    assert_eq!(db.get_totp_status()?, (false, 0));
+
+    tg_srv.abort();
     Ok(())
 }

@@ -8,12 +8,14 @@ use crate::cluster::ClusterManager;
 use crate::db::{normalize_base_path, Database};
 use crate::monitor::RuntimeMonitor;
 use crate::process::ShoesProcessManager;
+use crate::telegram::TelegramService;
 
 pub struct AppState {
     pub db: Arc<Database>,
     pub proc_mgr: Arc<ShoesProcessManager>,
     pub monitor: Arc<RuntimeMonitor>,
     pub cluster: Arc<ClusterManager>,
+    pub telegram: Arc<TelegramService>,
     pub sessions: SessionStore,
     pub login_guard: LoginGuard,
     pub listener_scheme: &'static str,
@@ -31,11 +33,16 @@ impl AppState {
         settings: &crate::models::PanelSettings,
     ) -> Arc<Self> {
         let cluster = ClusterManager::new(db.clone());
+        let telegram =
+            TelegramService::new(db.clone(), proc_mgr.clone(), monitor.clone(), cluster.clone());
+        cluster.set_telegram(telegram.clone());
+        monitor.set_telegram(telegram.clone());
         let st = Arc::new(Self {
             db,
             proc_mgr,
             monitor,
             cluster,
+            telegram,
             sessions: SessionStore::default(),
             login_guard: LoginGuard::default(),
             base_path: RwLock::new(settings.panel_base_path.clone()),

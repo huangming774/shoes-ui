@@ -10,8 +10,11 @@ mod monitor;
 mod ops_util;
 mod process;
 mod reality_probe;
+mod sql_backend;
 mod state;
 mod sub_gen;
+mod telegram;
+mod totp;
 mod yaml_gen;
 
 use anyhow::{Context, Result};
@@ -29,6 +32,10 @@ use crate::api::build_inner_router;
 use crate::db::{validated_base_path, Database};
 use crate::monitor::RuntimeMonitor;
 use crate::process::ShoesProcessManager;
+use crate::sql_backend::{
+    db_config_path, mask_db_url, parse_db_url_to_config, resolve_db_config, save_db_config,
+    DbConfig, DbKind,
+};
 use crate::state::AppState;
 
 fn resolve_data_dir(custom: Option<String>) -> PathBuf {
@@ -51,18 +58,165 @@ fn print_help() {
         "shoes-panel v{} — 3x-ui style web panel for cfal/shoes
 
 USAGE:
-  shoes-panel [serve] [--data-dir <DIR>] [--port <PORT>]
-  shoes-panel reset [--username <USER>] [--password <PASS>] [--random] [--data-dir <DIR>]
-  shoes-panel setting [--port <PORT>] [--base-path <PATH>] [--shoes-bin <PATH>] [--public-host <HOST>] [--data-dir <DIR>]
+  shoes-panel [serve] [--data-dir <DIR>] [--db-url <URL>] [--port <PORT>]
+  shoes-panel db status [--data-dir <DIR>] [--db-url <URL>]
+  shoes-panel db use-postgres --url <POSTGRES_URL> [--migrate] [--data-dir <DIR>]
+  shoes-panel db use-sqlite [--migrate] [--data-dir <DIR>]
+  shoes-panel reset [--username <USER>] [--password <PASS>] [--random] [--disable-totp] [--data-dir <DIR>] [--db-url <URL>]
+  shoes-panel totp [status|disable] [--data-dir <DIR>] [--db-url <URL>]
+  shoes-panel setting [--port <PORT>] [--base-path <PATH>] [--shoes-bin <PATH>] [--public-host <HOST>] [--data-dir <DIR>] [--db-url <URL>]
   shoes-panel cert ip [--ip <IP>] [--email <EMAIL>] [--listen <ADDR>] [--staging] [--panel-https] [--data-dir <DIR>]
   shoes-panel cert self-signed [--ip <IP>] [--panel-https] [--data-dir <DIR>]
   shoes-panel cert clear [--data-dir <DIR>]
-  shoes-panel backup [--data-dir <DIR>]
-  shoes-panel restore <BACKUP_DB_FILE> [--data-dir <DIR>]
-  shoes-panel info [--data-dir <DIR>]
+  shoes-panel backup [--data-dir <DIR>] [--db-url <URL>]
+  shoes-panel restore <BACKUP_DB_FILE> [--data-dir <DIR>] [--db-url <URL>]
+  shoes-panel info [--data-dir <DIR>] [--db-url <URL>]
   shoes-panel version",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+fn first_positional_arg(args: &[String]) -> Option<&str> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if matches!(
+            a,
+            "--data-dir"
+                | "-d"
+                | "--db-url"
+                | "--url"
+                | "--username"
+                | "-u"
+                | "--password"
+                | "-p"
+                | "--port"
+                | "--base-path"
+                | "--shoes-bin"
+                | "--public-host"
+        ) {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some(a);
+    }
+    None
+}
+
+fn run_db_cli(data_dir: &PathBuf, cli_db_url: Option<&str>, args: &[String]) -> Result<()> {
+    let action = first_positional_arg(args).unwrap_or("status");
+
+    let mut url_arg: Option<String> = cli_db_url.map(|s| s.to_string());
+    let mut migrate = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--url" | "--db-url" if i + 1 < args.len() => {
+                url_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--migrate" => {
+                migrate = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    match action {
+        "status" => {
+            let cfg = resolve_db_config(data_dir, cli_db_url)?;
+            let cfg_file = db_config_path(data_dir);
+            let db = Database::open_with_config(data_dir, &cfg)?;
+            let totals = db.inbound_totals()?;
+            println!("==========================================");
+            println!("shoes-panel database status:");
+            println!(
+                "  Engine       : {}",
+                match db.kind() {
+                    DbKind::Sqlite => "SQLite (default)",
+                    DbKind::Postgres => "PostgreSQL",
+                }
+            );
+            println!("  Target       : {}", db.display_target());
+            println!(
+                "  Config file  : {} ({})",
+                cfg_file.display(),
+                if cfg_file.is_file() { "present" } else { "default sqlite" }
+            );
+            println!(
+                "  Connectivity : OK ({} inbounds, {} clients)",
+                totals.inbounds_total, totals.clients_total
+            );
+            println!("==========================================");
+            Ok(())
+        }
+        "use-postgres" | "use-postgresql" | "postgres" => {
+            let raw_url = url_arg.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Missing PostgreSQL URL. Usage: shoes-panel db use-postgres --url postgres://user:pass@127.0.0.1:5432/shoesui [--migrate]"
+                )
+            })?;
+            let cfg = parse_db_url_to_config(&raw_url)?;
+            if !cfg.is_postgres() {
+                anyhow::bail!("Expected a PostgreSQL URL (postgres://... or postgresql://...)");
+            }
+            let pg_db = Database::open_postgres(&cfg.url, data_dir)?;
+            if migrate {
+                let sqlite_path = data_dir.join("panel.db");
+                if sqlite_path.is_file() {
+                    let sqlite_db = Database::open(&sqlite_path, data_dir)?;
+                    let snapshot = sqlite_db.backup_snapshot()?;
+                    let pre = pg_db.restore_from_bytes(&snapshot)?;
+                    let totals = pg_db.inbound_totals()?;
+                    println!(
+                        "✓ Migrated existing SQLite data to PostgreSQL ({} inbounds, {} clients; safety backup: backups/{})",
+                        totals.inbounds_total, totals.clients_total, pre
+                    );
+                } else {
+                    println!("Note: {} not found; initialized fresh PostgreSQL schema.", sqlite_path.display());
+                }
+            }
+            save_db_config(data_dir, &cfg)?;
+            println!("==========================================");
+            println!("✓ Switched shoes-panel database backend to PostgreSQL!");
+            println!("  Target       : {}", mask_db_url(&cfg.url));
+            println!("  Config saved : {}", db_config_path(data_dir).display());
+            println!("  Note         : Restart shoes-panel service to apply.");
+            println!("==========================================");
+            Ok(())
+        }
+        "use-sqlite" | "sqlite" => {
+            let prev_cfg = resolve_db_config(data_dir, cli_db_url).unwrap_or_default();
+            let sqlite_path = data_dir.join("panel.db");
+            let sqlite_db = Database::open(&sqlite_path, data_dir)?;
+            if migrate && prev_cfg.is_postgres() {
+                let pg_db = Database::open_postgres(&prev_cfg.url, data_dir)?;
+                let snapshot = pg_db.backup_snapshot()?;
+                let pre = sqlite_db.restore_from_bytes(&snapshot)?;
+                let totals = sqlite_db.inbound_totals()?;
+                println!(
+                    "✓ Migrated existing PostgreSQL data to SQLite ({} inbounds, {} clients; safety backup: backups/{})",
+                    totals.inbounds_total, totals.clients_total, pre
+                );
+            }
+            save_db_config(data_dir, &DbConfig::sqlite())?;
+            println!("==========================================");
+            println!("✓ Switched shoes-panel database backend to SQLite!");
+            println!("  Target       : {}", sqlite_path.display());
+            println!("  Config saved : {}", db_config_path(data_dir).display());
+            println!("  Note         : Restart shoes-panel service to apply.");
+            println!("==========================================");
+            Ok(())
+        }
+        other => anyhow::bail!(
+            "Unknown db subcommand '{other}'. Usage: shoes-panel db [status|use-postgres|use-sqlite]"
+        ),
+    }
 }
 
 async fn detect_public_ip_cli() -> Option<String> {
@@ -146,7 +300,7 @@ async fn run_cert_cli(db: &Database, args: &[String]) -> Result<()> {
                 panel_https = true;
                 i += 1;
             }
-            "--data-dir" | "-d" if i + 1 < args.len() => {
+            "--data-dir" | "-d" | "--db-url" if i + 1 < args.len() => {
                 i += 2;
             }
             _ => {
@@ -345,9 +499,11 @@ async fn main() -> Result<()> {
     }
 
     let mut data_dir_arg: Option<String> = None;
+    let mut db_url_arg: Option<String> = None;
     let mut username_arg: Option<String> = None;
     let mut password_arg: Option<String> = None;
     let mut random_creds = false;
+    let mut disable_totp_flag = false;
     let mut port_arg: Option<u16> = None;
     let mut base_path_arg: Option<String> = None;
     let mut shoes_bin_arg: Option<String> = None;
@@ -360,6 +516,10 @@ async fn main() -> Result<()> {
                 data_dir_arg = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--db-url" if i + 1 < args.len() => {
+                db_url_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
             "--username" | "-u" if i + 1 < args.len() => {
                 username_arg = Some(args[i + 1].clone());
                 i += 2;
@@ -370,6 +530,10 @@ async fn main() -> Result<()> {
             }
             "--random" => {
                 random_creds = true;
+                i += 1;
+            }
+            "--disable-totp" => {
+                disable_totp_flag = true;
                 i += 1;
             }
             "--port" if i + 1 < args.len() => {
@@ -399,8 +563,13 @@ async fn main() -> Result<()> {
     }
 
     let data_dir = resolve_data_dir(data_dir_arg);
-    let db_path = data_dir.join("panel.db");
-    let db = Arc::new(Database::open(&db_path, &data_dir)?);
+    if subcmd == "db" {
+        run_db_cli(&data_dir, db_url_arg.as_deref(), &args)?;
+        return Ok(());
+    }
+
+    let db_cfg = resolve_db_config(&data_dir, db_url_arg.as_deref())?;
+    let db = Arc::new(Database::open_with_config(&data_dir, &db_cfg)?);
 
     match subcmd.as_str() {
         "cert" => {
@@ -414,10 +583,8 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         "restore" => {
-            let file_arg = args
-                .iter()
-                .find(|a| !a.starts_with('-'))
-                .ok_or_else(|| anyhow::anyhow!("Usage: shoes-panel restore <BACKUP_DB_FILE> [--data-dir <DIR>]"))?;
+            let file_arg = first_positional_arg(&args)
+                .ok_or_else(|| anyhow::anyhow!("Usage: shoes-panel restore <BACKUP_DB_FILE> [--data-dir <DIR>] [--db-url <URL>]"))?;
             let bytes = std::fs::read(file_arg)
                 .with_context(|| format!("Cannot read backup file '{file_arg}'"))?;
             let pre_backup = db.restore_from_bytes(&bytes)?;
@@ -441,11 +608,42 @@ async fn main() -> Result<()> {
                 }
             });
             db.update_credentials(None, &user, &pass)?;
+            if disable_totp_flag {
+                let _ = db.disable_totp_force_cli()?;
+            }
             println!("==========================================");
             println!("Credentials reset successfully!");
             println!("  Username : {user}");
             println!("  Password : {pass}");
+            if disable_totp_flag {
+                println!("  2FA TOTP : DISABLED");
+            }
             println!("==========================================");
+            return Ok(());
+        }
+        "totp" => {
+            let action = first_positional_arg(&args).unwrap_or("status");
+            match action {
+                "status" => {
+                    let (enabled, rem) = db.get_totp_status()?;
+                    println!(
+                        "2FA (TOTP) status: {} (recovery codes remaining: {})",
+                        if enabled { "ENABLED" } else { "DISABLED" },
+                        rem
+                    );
+                }
+                "disable" | "off" | "clear" => {
+                    let was_enabled = db.disable_totp_force_cli()?;
+                    if was_enabled {
+                        println!("✓ 2FA (TOTP) has been disabled. You can now sign in with username & password only.");
+                    } else {
+                        println!("2FA (TOTP) is already disabled.");
+                    }
+                }
+                other => {
+                    anyhow::bail!("Unknown totp action '{other}'. Usage: shoes-panel totp [status|disable]");
+                }
+            }
             return Ok(());
         }
         "setting" => {
@@ -490,9 +688,22 @@ async fn main() -> Result<()> {
             } else {
                 url_host_raw.to_string()
             };
+            let (totp_enabled, _) = db.get_totp_status().unwrap_or((false, 0));
             println!("==========================================");
             println!("shoes-panel current configuration:");
+            println!(
+                "  Database     : {} ({})",
+                match db.kind() {
+                    DbKind::Sqlite => "SQLite",
+                    DbKind::Postgres => "PostgreSQL",
+                },
+                db.display_target()
+            );
             println!("  Admin user   : {u}");
+            println!(
+                "  2FA (TOTP)   : {}",
+                if totp_enabled { "ENABLED" } else { "disabled" }
+            );
             println!("  Scheme       : {scheme}");
             println!("  Listen       : {}:{}", s.panel_listen, s.panel_port);
             println!("  Base path    : {}", s.panel_base_path);
@@ -596,10 +807,12 @@ async fn main() -> Result<()> {
     });
 
     tracing::info!(
-        "shoes-panel listening on {}://{}{}",
+        "shoes-panel listening on {}://{}{} [db: {} ({})]",
         scheme,
         addr,
-        state.get_base_path()
+        state.get_base_path(),
+        db.kind().as_str(),
+        db.display_target()
     );
 
     let make_svc = axum::routing::any_service(app);

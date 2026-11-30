@@ -32,7 +32,7 @@
           :type="listenerScheme === 'https' ? 'success' : 'warning'"
           show-icon
           :message="listenerScheme === 'https' ? t('settings.httpsActive') : t('settings.httpPlain')"
-          style="margin-bottom: 14px"
+          style="margin-bottom: 10px"
         >
           <template v-if="listenerScheme !== 'https'" #action>
             <a-button size="small" type="primary" ghost @click="emit('navigate', 'certificates')">
@@ -40,6 +40,32 @@
             </a-button>
           </template>
         </a-alert>
+
+        <div
+          v-if="loaded"
+          style="
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            padding: 8px 12px;
+            margin-bottom: 14px;
+            border-radius: 6px;
+            border: 1px solid rgba(148, 163, 184, 0.28);
+            background: rgba(148, 163, 184, 0.08);
+            font-size: 13px;
+          "
+        >
+          <a-space wrap size="small">
+            <span style="font-weight: 500">{{ t('settings.dbEngine') }}:</span>
+            <a-tag :color="dbDriver === 'postgres' ? 'blue' : 'green'" style="margin: 0">
+              {{ dbDriver === 'postgres' ? '🐘 PostgreSQL' : '🗄️ SQLite' }}
+            </a-tag>
+            <code style="font-size: 12px; opacity: 0.85">{{ dbTarget }}</code>
+          </a-space>
+          <span style="font-size: 12px; opacity: 0.72">{{ t('settings.dbEngineHint') }}</span>
+        </div>
 
         <a-row :gutter="12">
           <a-col :xs="24" :md="12">
@@ -351,14 +377,101 @@
         </a-row>
 
         <a-row :gutter="12">
-          <a-col :xs="24" :md="12">
+          <a-col :xs="24" :md="9">
             <a-form-item :label="t('settings.tgBotToken')">
               <a-input-password v-model:value="form.tg_bot_token" placeholder="123456789:ABCdefGHIjklMNO..." />
             </a-form-item>
           </a-col>
-          <a-col :xs="24" :md="12">
+          <a-col :xs="24" :md="8">
             <a-form-item :label="t('settings.tgChatId')">
               <a-input v-model:value="form.tg_chat_id" placeholder="123456789 (or comma separated IDs)" />
+            </a-form-item>
+          </a-col>
+          <a-col :xs="24" :md="7">
+            <a-form-item :label="t('settings.tgApiBaseUrl')">
+              <a-input v-model:value="form.tg_bot.api_base_url" placeholder="https://api.telegram.org" />
+            </a-form-item>
+          </a-col>
+        </a-row>
+
+        <!-- Telegram Alerts & Interactive Bot Sub-Section -->
+        <a-divider orientation="left" style="margin: 6px 0 12px">
+          🤖 {{ t('settings.tgBotSection') }}
+        </a-divider>
+
+        <a-row :gutter="[14, 10]" style="margin-bottom: 10px">
+          <a-col :xs="24" :md="12">
+            <a-space align="start">
+              <a-switch v-model:checked="form.tg_bot.interactive_enabled" />
+              <div>
+                <div style="font-weight: 500">{{ t('settings.tgInteractiveEnable') }}</div>
+                <div style="font-size: 12px; opacity: 0.72">{{ t('settings.tgInteractiveHint') }}</div>
+              </div>
+            </a-space>
+          </a-col>
+          <a-col :xs="24" :md="12">
+            <a-space align="center">
+              <a-switch
+                v-model:checked="form.tg_bot.allow_public_sub_query"
+                :disabled="!form.tg_bot.interactive_enabled"
+              />
+              <span>{{ t('settings.tgPublicSubQuery') }}</span>
+            </a-space>
+          </a-col>
+        </a-row>
+
+        <div style="margin-bottom: 12px">
+          <div style="font-size: 12px; opacity: 0.78; margin-bottom: 8px">
+            {{ t('settings.tgAlertsLabel') }}
+          </div>
+          <div style="display: flex; flex-wrap: wrap; gap: 12px 18px">
+            <a-checkbox v-model:checked="form.tg_bot.notify_cluster_status">
+              {{ t('settings.tgAlertCluster') }}
+            </a-checkbox>
+            <a-checkbox v-model:checked="form.tg_bot.notify_login_failure">
+              {{ t('settings.tgAlertLoginFail') }}
+            </a-checkbox>
+            <a-checkbox v-model:checked="form.tg_bot.notify_login_success">
+              {{ t('settings.tgAlertLoginOk') }}
+            </a-checkbox>
+            <a-checkbox v-model:checked="form.tg_bot.notify_quota_expiry">
+              {{ t('settings.tgAlertQuota') }}
+            </a-checkbox>
+            <a-checkbox v-model:checked="form.tg_bot.notify_resource_load">
+              {{ t('settings.tgAlertResource') }}
+            </a-checkbox>
+          </div>
+        </div>
+
+        <a-row v-if="form.tg_bot.notify_resource_load" :gutter="12">
+          <a-col :xs="8" :md="6">
+            <a-form-item :label="t('settings.tgCpuThreshold')">
+              <a-input-number
+                v-model:value="form.tg_bot.cpu_threshold_pct"
+                :min="50"
+                :max="100"
+                style="width: 100%"
+              />
+            </a-form-item>
+          </a-col>
+          <a-col :xs="8" :md="6">
+            <a-form-item :label="t('settings.tgMemThreshold')">
+              <a-input-number
+                v-model:value="form.tg_bot.mem_threshold_pct"
+                :min="50"
+                :max="100"
+                style="width: 100%"
+              />
+            </a-form-item>
+          </a-col>
+          <a-col :xs="8" :md="6">
+            <a-form-item :label="t('settings.tgDiskThreshold')">
+              <a-input-number
+                v-model:value="form.tg_bot.disk_threshold_pct"
+                :min="50"
+                :max="100"
+                style="width: 100%"
+              />
             </a-form-item>
           </a-col>
         </a-row>
@@ -367,6 +480,13 @@
       <a-space wrap style="margin-bottom: 14px">
         <a-button type="primary" :disabled="!loaded" :loading="saving" @click="saveAllSettings">
           {{ t('app.save') }}
+        </a-button>
+        <a-button
+          :loading="testingTgNotify"
+          :disabled="!form.tg_bot_token || !form.tg_chat_id"
+          @click="handleTestTgNotify"
+        >
+          🔔 {{ t('settings.tgNotifyTestBtn') }}
         </a-button>
         <a-button :loading="backingUpNow" @click="handleBackupNow">
           💾 {{ t('settings.backupNowBtn') }}
@@ -461,6 +581,176 @@
         </a-button>
       </a-form>
     </a-card>
+
+    <!-- 5. Two-Factor Authentication (2FA / TOTP) -->
+    <a-card :title="`🔐 ${t('settings.totpSection')}`" size="small">
+      <template #extra>
+        <a-space size="small">
+          <a-tag :color="totpEnabled ? 'green' : 'default'" style="margin: 0">
+            {{ totpEnabled ? t('settings.totpEnabledBadge') : t('settings.totpDisabledBadge') }}
+          </a-tag>
+          <a-tag v-if="totpEnabled" color="blue" style="margin: 0">
+            {{ t('settings.totpRecoveryRemaining', { n: totpRecoveryRemaining }) }}
+          </a-tag>
+        </a-space>
+      </template>
+
+      <p style="margin: 0 0 12px; font-size: 13px; opacity: 0.8">
+        {{ t('settings.totpDesc') }}
+      </p>
+
+      <!-- State A: 2FA Disabled -->
+      <template v-if="!totpEnabled">
+        <a-button
+          v-if="!totpSetupData"
+          type="primary"
+          :loading="totpBusy"
+          :disabled="!loaded"
+          @click="handleStartTotpSetup"
+        >
+          🔐 {{ t('settings.totpStartSetup') }}
+        </a-button>
+
+        <div v-else style="border: 1px solid var(--panel-line); border-radius: 10px; padding: 14px">
+          <a-row :gutter="[18, 14]" align="middle">
+            <a-col :xs="24" :md="7" style="display: flex; flex-direction: column; align-items: center; gap: 8px">
+              <div
+                v-if="totpQrDataUrl"
+                style="background: #fff; padding: 10px; border-radius: 10px; box-shadow: 0 2px 8px rgba(0,0,0,0.12)"
+              >
+                <img :src="totpQrDataUrl" alt="TOTP QR" style="width: 180px; height: 180px; display: block" />
+              </div>
+              <span style="font-size: 12px; opacity: 0.72; text-align: center">
+                {{ t('settings.totpScanTip') }}
+              </span>
+            </a-col>
+            <a-col :xs="24" :md="17">
+              <div style="margin-bottom: 10px">
+                <div style="font-size: 12px; opacity: 0.75; margin-bottom: 4px">
+                  {{ t('settings.totpManualSecret') }}
+                </div>
+                <a-space wrap>
+                  <code style="font-size: 13px; padding: 3px 8px; border-radius: 6px; background: var(--panel-inset)">
+                    {{ totpSetupData.secret }}
+                  </code>
+                  <a-button size="small" @click="copyTextAndToast(totpSetupData.secret)">
+                    {{ t('app.copy') }}
+                  </a-button>
+                </a-space>
+              </div>
+
+              <a-form layout="vertical">
+                <a-row :gutter="12">
+                  <a-col :xs="24" :sm="12">
+                    <a-form-item :label="t('settings.currPwd')" required>
+                      <a-input-password v-model:value="totpSetupForm.current_password" autocomplete="current-password" />
+                    </a-form-item>
+                  </a-col>
+                  <a-col :xs="24" :sm="12">
+                    <a-form-item :label="t('settings.totpCodeLabel')" required>
+                      <a-input
+                        v-model:value="totpSetupForm.code"
+                        maxlength="8"
+                        style="font-family: monospace; letter-spacing: 0.1em"
+                        :placeholder="t('settings.totpCodePlaceholder')"
+                      />
+                    </a-form-item>
+                  </a-col>
+                </a-row>
+                <a-space>
+                  <a-button type="primary" :loading="totpBusy" @click="handleEnableTotp">
+                    ✅ {{ t('settings.totpConfirmEnable') }}
+                  </a-button>
+                  <a-button @click="cancelTotpSetup">
+                    {{ t('app.cancel') }}
+                  </a-button>
+                </a-space>
+              </a-form>
+            </a-col>
+          </a-row>
+        </div>
+      </template>
+
+      <!-- State B: 2FA Enabled -->
+      <template v-else>
+        <a-space wrap>
+          <a-button @click="openTotpActionModal('regen')">
+            🔄 {{ t('settings.totpRegenRecovery') }}
+          </a-button>
+          <a-button danger @click="openTotpActionModal('disable')">
+            🔓 {{ t('settings.totpDisableBtn') }}
+          </a-button>
+        </a-space>
+      </template>
+    </a-card>
+
+    <!-- Disable 2FA / Regenerate Recovery Codes Verification Modal -->
+    <a-modal
+      v-model:open="totpActionModalOpen"
+      :title="totpActionMode === 'disable' ? t('settings.totpDisableTitle') : t('settings.totpRegenTitle')"
+      :confirm-loading="totpBusy"
+      @ok="handleConfirmTotpAction"
+    >
+      <a-form layout="vertical">
+        <a-form-item :label="t('settings.currPwd')" required>
+          <a-input-password v-model:value="totpActionForm.current_password" autocomplete="current-password" />
+        </a-form-item>
+        <a-form-item :label="t('settings.totpCodeLabel')" required>
+          <a-input
+            v-model:value="totpActionForm.code"
+            maxlength="16"
+            style="font-family: monospace; letter-spacing: 0.08em"
+            :placeholder="totpActionMode === 'disable' ? t('app.totpPlaceholder') : t('settings.totpCodePlaceholder')"
+          />
+        </a-form-item>
+      </a-form>
+    </a-modal>
+
+    <!-- One-Time Recovery Codes Display Modal -->
+    <a-modal
+      v-model:open="recoveryModalOpen"
+      :title="`🔑 ${t('settings.totpRecoveryModalTitle')}`"
+      width="520px"
+      :mask-closable="false"
+      @ok="recoveryModalOpen = false"
+    >
+      <a-alert
+        type="warning"
+        show-icon
+        :message="t('settings.totpRecoveryOnceWarn')"
+        style="margin-bottom: 14px; font-size: 12px"
+      />
+      <div
+        style="
+          display: grid;
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+          gap: 8px;
+          padding: 12px;
+          border-radius: 8px;
+          background: var(--panel-inset);
+          font-family: monospace;
+          font-size: 14px;
+          text-align: center;
+          margin-bottom: 14px;
+        "
+      >
+        <div
+          v-for="rc in latestRecoveryCodes"
+          :key="rc"
+          style="padding: 6px; border-radius: 6px; border: 1px solid var(--panel-line)"
+        >
+          {{ rc }}
+        </div>
+      </div>
+      <a-space wrap>
+        <a-button type="primary" ghost @click="copyRecoveryCodes">
+          📋 {{ t('app.copy') }}
+        </a-button>
+        <a-button @click="downloadRecoveryCodes">
+          ⬇ {{ t('settings.totpDownloadRecovery') }}
+        </a-button>
+      </a-space>
+    </a-modal>
   </div>
 </template>
 
@@ -468,7 +758,9 @@
 import { computed, onMounted, reactive, ref } from 'vue';
 import { message, Modal } from 'ant-design-vue';
 import { useI18n } from 'vue-i18n';
+import QRCode from 'qrcode';
 import { api } from '../api';
+import { copyText } from '../utils';
 
 const emit = defineEmits(['loggedOut', 'navigate']);
 const { t } = useI18n();
@@ -478,6 +770,8 @@ const saving = ref(false);
 const updatingPwd = ref(false);
 const restartingPanel = ref(false);
 const listenerScheme = ref('http');
+const dbDriver = ref('sqlite');
+const dbTarget = ref('');
 
 const updates = ref(null);
 const checkingUpdates = ref(false);
@@ -488,8 +782,21 @@ const backups = ref([]);
 const loadingBackups = ref(false);
 const backingUpNow = ref(false);
 const testingTg = ref(false);
+const testingTgNotify = ref(false);
 const restoring = ref(false);
 const restoreFileInput = ref(null);
+
+const totpEnabled = ref(false);
+const totpRecoveryRemaining = ref(0);
+const totpBusy = ref(false);
+const totpSetupData = ref(null);
+const totpQrDataUrl = ref('');
+const totpSetupForm = reactive({ current_password: '', code: '' });
+const totpActionModalOpen = ref(false);
+const totpActionMode = ref('disable');
+const totpActionForm = reactive({ current_password: '', code: '' });
+const recoveryModalOpen = ref(false);
+const latestRecoveryCodes = ref([]);
 
 const form = reactive({
   panel_listen: '0.0.0.0',
@@ -512,6 +819,19 @@ const form = reactive({
   tg_bot_token: '',
   tg_chat_id: '',
   tg_backup_enabled: false,
+  tg_bot: {
+    interactive_enabled: false,
+    allow_public_sub_query: false,
+    notify_login_success: false,
+    notify_login_failure: true,
+    notify_cluster_status: true,
+    notify_quota_expiry: true,
+    notify_resource_load: false,
+    cpu_threshold_pct: 90,
+    mem_threshold_pct: 90,
+    disk_threshold_pct: 90,
+    api_base_url: '',
+  },
   core_global: {
     max_connections: null,
     max_connections_per_ip: null,
@@ -624,15 +944,36 @@ function formatTime(unixSec) {
   return new Date(unixSec * 1000).toLocaleString();
 }
 
+function applyTgBotDefaults(tb = {}) {
+  form.tg_bot = {
+    interactive_enabled: Boolean(tb.interactive_enabled),
+    allow_public_sub_query: Boolean(tb.allow_public_sub_query),
+    notify_login_success: Boolean(tb.notify_login_success),
+    notify_login_failure: tb.notify_login_failure !== false,
+    notify_cluster_status: tb.notify_cluster_status !== false,
+    notify_quota_expiry: tb.notify_quota_expiry !== false,
+    notify_resource_load: Boolean(tb.notify_resource_load),
+    cpu_threshold_pct: tb.cpu_threshold_pct || 90,
+    mem_threshold_pct: tb.mem_threshold_pct || 90,
+    disk_threshold_pct: tb.disk_threshold_pct || 90,
+    api_base_url: tb.api_base_url || '',
+  };
+}
+
 async function loadSettings() {
   loaded.value = false;
   loadError.value = '';
   try {
     const res = await api.getSettings();
     Object.assign(form, res.settings);
+    applyTgBotDefaults(res.settings?.tg_bot);
     syncCoreGlobalToUi(res.settings?.core_global);
     pwdForm.new_username = res.admin_username || 'admin';
     listenerScheme.value = res.listener_scheme || 'http';
+    dbDriver.value = res.db_driver || 'sqlite';
+    dbTarget.value = res.db_target || '';
+    totpEnabled.value = Boolean(res.totp_enabled);
+    totpRecoveryRemaining.value = Number(res.totp_recovery_remaining || 0);
     loaded.value = true;
   } catch (e) {
     loadError.value = e.message;
@@ -675,6 +1016,7 @@ async function saveAllSettings() {
     const payload = { ...form, core_global: buildCoreGlobalFromUi() };
     const saved = await api.saveSettings(payload);
     Object.assign(form, saved);
+    applyTgBotDefaults(saved.tg_bot);
     syncCoreGlobalToUi(saved.core_global);
     message.success(t('app.saveSuccess'));
     if (saved.panel_base_path !== prevBase) {
@@ -758,6 +1100,7 @@ async function handleTestTgBackup() {
     const res = await api.backupTgTest({
       tg_bot_token: form.tg_bot_token,
       tg_chat_id: form.tg_chat_id,
+      api_base_url: form.tg_bot?.api_base_url || '',
     });
     message.success(`Telegram OK (${res.sent_chats} chat(s), ${res.filename})`);
   } catch (e) {
@@ -765,6 +1108,132 @@ async function handleTestTgBackup() {
   } finally {
     testingTg.value = false;
   }
+}
+
+async function handleTestTgNotify() {
+  testingTgNotify.value = true;
+  try {
+    const res = await api.tgNotifyTest({
+      tg_bot_token: form.tg_bot_token,
+      tg_chat_id: form.tg_chat_id,
+      api_base_url: form.tg_bot?.api_base_url || '',
+    });
+    message.success(t('settings.tgNotifyTestOk', { bot: res.bot_username, n: res.sent_chats }));
+  } catch (e) {
+    message.error(e.message);
+  } finally {
+    testingTgNotify.value = false;
+  }
+}
+
+async function copyTextAndToast(txt) {
+  await copyText(txt);
+  message.success(t('app.copied'));
+}
+
+async function handleStartTotpSetup() {
+  totpBusy.value = true;
+  try {
+    const res = await api.totpSetup();
+    totpSetupData.value = res;
+    totpSetupForm.current_password = '';
+    totpSetupForm.code = '';
+    totpQrDataUrl.value = await QRCode.toDataURL(res.otpauth_uri, { width: 200, margin: 1 });
+  } catch (e) {
+    message.error(e.message);
+  } finally {
+    totpBusy.value = false;
+  }
+}
+
+function cancelTotpSetup() {
+  totpSetupData.value = null;
+  totpQrDataUrl.value = '';
+  totpSetupForm.current_password = '';
+  totpSetupForm.code = '';
+}
+
+async function handleEnableTotp() {
+  if (!totpSetupForm.current_password || !totpSetupForm.code.trim()) return;
+  totpBusy.value = true;
+  try {
+    const res = await api.totpEnable({
+      current_password: totpSetupForm.current_password,
+      code: totpSetupForm.code.trim(),
+    });
+    totpEnabled.value = true;
+    latestRecoveryCodes.value = res.recovery_codes || [];
+    totpRecoveryRemaining.value = latestRecoveryCodes.value.length;
+    cancelTotpSetup();
+    recoveryModalOpen.value = true;
+    message.success(t('settings.totpEnabledSuccess'));
+  } catch (e) {
+    message.error(e.message);
+  } finally {
+    totpBusy.value = false;
+  }
+}
+
+function openTotpActionModal(mode) {
+  totpActionMode.value = mode;
+  totpActionForm.current_password = '';
+  totpActionForm.code = '';
+  totpActionModalOpen.value = true;
+}
+
+async function handleConfirmTotpAction() {
+  if (!totpActionForm.current_password || !totpActionForm.code.trim()) return;
+  totpBusy.value = true;
+  try {
+    if (totpActionMode.value === 'disable') {
+      await api.totpDisable({
+        current_password: totpActionForm.current_password,
+        code: totpActionForm.code.trim(),
+      });
+      totpEnabled.value = false;
+      totpRecoveryRemaining.value = 0;
+      totpActionModalOpen.value = false;
+      message.success(t('settings.totpDisableSuccess'));
+    } else {
+      const res = await api.totpRegenerateRecovery({
+        current_password: totpActionForm.current_password,
+        code: totpActionForm.code.trim(),
+      });
+      latestRecoveryCodes.value = res.recovery_codes || [];
+      totpRecoveryRemaining.value = latestRecoveryCodes.value.length;
+      totpActionModalOpen.value = false;
+      recoveryModalOpen.value = true;
+    }
+  } catch (e) {
+    message.error(e.message);
+  } finally {
+    totpBusy.value = false;
+  }
+}
+
+async function copyRecoveryCodes() {
+  await copyText(latestRecoveryCodes.value.join('\n'));
+  message.success(t('app.copied'));
+}
+
+function downloadRecoveryCodes() {
+  const txt = [
+    'Shoes Panel — 2FA Emergency Recovery Codes',
+    `Generated: ${new Date().toISOString()}`,
+    'Each code can only be used once:',
+    '',
+    ...latestRecoveryCodes.value,
+    '',
+  ].join('\n');
+  const blob = new Blob([txt], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'shoes-panel-recovery-codes.txt';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
 }
 
 function triggerUploadRestore() {
