@@ -6,6 +6,7 @@
 *Rust 单二进制后端 · 内嵌 Vue 3 + Ant Design Vue 10 国语言前端 (含 RTL) · 零侵入热重载*
 
 [![Release](https://img.shields.io/github/v/release/huangming774/shoes-ui?logo=github)](https://github.com/huangming774/shoes-ui/releases)
+[![CI](https://github.com/huangming774/shoes-ui/actions/workflows/ci.yml/badge.svg)](https://github.com/huangming774/shoes-ui/actions/workflows/ci.yml)
 [![Build & Release](https://github.com/huangming774/shoes-ui/actions/workflows/release.yml/badge.svg)](https://github.com/huangming774/shoes-ui/actions/workflows/release.yml)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](./LICENSE)
 [![Rust](https://img.shields.io/badge/Backend-Rust%20%2B%20Axum-orange.svg)](https://www.rust-lang.org/)
@@ -36,7 +37,7 @@
 | :---: | :---: |
 | ![Routing Rules Preview](./docs/screenshots/rules.png) | ![DNS and Hosts Preview](./docs/screenshots/dns.png) |
 
-| 核心全局限流、QUIC 内存调优、内置 NTP 与在线升级 | 登录页（中英双语 / 深浅主题） |
+| 核心全局限流、QUIC 内存调优、内置 NTP 与在线升级 | 登录页（10 国语言 / 2FA / 深浅主题） |
 | :---: | :---: |
 | ![Settings Global Limits & NTP Preview](./docs/screenshots/settings.png) | ![Login Preview](./docs/screenshots/login.png) |
 
@@ -46,7 +47,7 @@
 
 - **零侵入对接官方 `shoes` 内核**
   - 完全兼容原版 `shoes` 可执行文件，无需打补丁或维护私有分支。
-  - 每次增删改入站、证书、DNS 组、规则集、全局设置或路由规则时，先在后台执行 `shoes check` 预校验候选 YAML（校验失败自动回滚数据库并返回具体报错），通过后原子替换配置文件触发 `shoes` 无感热重载（Linux 下额外发送 `SIGHUP` 秒级生效）。
+  - 每次增删改入站、证书、DNS 组、规则集、全局设置或路由规则时，先在后台执行 `shoes check` 预校验候选 YAML（校验失败自动回滚数据库并返回具体报错），通过后原地写入配置文件（保留 inode 以兼容文件监听）并触发 `shoes` 热重载（Linux 下额外发送 `SIGHUP` 秒级生效）。
 - **「入站 → 客户端」双层架构、单端口 443 多 SNI 复用与批量迁移**
   - 数据库原生采用 `inbounds` → `clients` 两层表结构。
   - 针对原生 `shoes` 单端口单凭据协议（VLESS / VMess / Trojan / Shadowsocks / Hysteria2 / TUIC 等），采用 **1 客户端 = 1 独立端口**，流量、配额上限、到期时间、按月重置日均按入站精准统计，并提供 **一键克隆新端口客户端 (`+Port`)** 按钮，一键复用证书/Reality 配置并自动分配新端口与全新密钥。
@@ -81,8 +82,8 @@
 - **仪表盘深度可观测性、流量计费与连接管理**
   - **近 2 分钟实时图**：实时绘制主机 CPU / 内存占用与网卡上下行速率。
   - **网络健康面板（Linux `/proc`）**：明确标注「Shoes 进程」与「主机」作用域，实时展示 Shoes 进程文件描述符占用（已用 / 软上限，如 `8,200 / 1,048,576`）、主机当前 TCP 拥塞算法，以及最近约 1 分钟的主机监听队列溢出（`ListenOverflows`）、TCP 重传段（`RetransSegs`）、UDP 接收/发送缓冲错误数。
-  - **Shoes 核心最近 24 小时历史趋势**：按分钟聚合持久化至 SQLite，支持切换查看 **核心 CPU、常驻内存（RSS）、活动连接数、代理上下行速率**，并在时间轴上以虚线标注 **核心启动 / 核心重启 / 配置重载** 事件与明细列表，方便回溯排障。
-  - **近 30 天每日代理流量 + 到期/超额自动停用**：每秒轮询 `shoes` Clash Controller API (`/connections`) 计算上下行增量写入 SQLite，触发配额或到期阈值时**自动禁用入站、热重载配置并立即踢出存量活动连接**；支持活动连接明细查看（单条/全部断开）与核心实时日志。
+  - **Shoes 核心最近 24 小时历史趋势**：按分钟聚合持久化至数据库（SQLite / PostgreSQL），支持切换查看 **核心 CPU、常驻内存（RSS）、活动连接数、代理上下行速率**，并在时间轴上以虚线标注 **核心启动 / 核心重启 / 配置重载** 事件与明细列表，方便回溯排障。
+  - **近 30 天每日代理流量 + 到期/超额自动停用与月度自动恢复**：每秒轮询 `shoes` Clash Controller API (`/connections`) 计算上下行增量写入数据库，触发入站或单客户端配额/到期阈值时**自动禁用、热重载配置并立即踢出存量活动连接**；按月流量重置后自动恢复因超额停用且未过期的入站；支持活动连接明细查看（单条/全部断开）与核心增量日志查看/导出。
 - **证书中心（支持公网 IP 免费 HTTPS）与出站实时测速**
   - 支持 **Let's Encrypt 免费公网 IP 证书**（`shortlived` 6 天短期证书，遵循 RFC 8555 / RFC 8738，后台每 30 分钟巡检、剩余不足 48 小时自动续期并热重载）与 **域名 ACME 自动申请/续期**（HTTP-01 / TLS-ALPN-01，自动同步最新 ToS），以及上传 PEM 证书、一键生成自签证书、引用服务器路径。
   - 支持 X.509 证书有效期检测、使用中删除保护，以及**一键应用到面板 HTTPS（在线热重载免重启）**。
@@ -139,7 +140,7 @@ flowchart LR
 
 ### 方式一：Linux VPS 一键安装脚本（推荐，systemd + `s-ui` 管理菜单）
 
-支持 `x86_64` 与 `aarch64` 架构的主流 Linux 发行版（Debian / Ubuntu / CentOS / Rocky / Alpine 等 systemd 环境）：
+支持 `x86_64`、`aarch64` 与 `armv7` 架构的主流 Linux systemd 发行版（Debian / Ubuntu / CentOS / Rocky 等；Alpine 等非 systemd 环境请使用 Docker 或直接下载静态 `musl` 二进制运行）：
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/huangming774/shoes-ui/main/install.sh)
@@ -186,10 +187,13 @@ docker run -d --name shoes-panel \
 git clone https://github.com/huangming774/shoes-ui.git
 cd shoes-ui
 docker compose up -d
+# 如需随容器一并启动 PostgreSQL 16：
+# docker compose --profile postgres up -d
 ```
 
 - 默认采用 `network_mode: host`，在面板中动态新增任何 TCP / UDP(QUIC) 入站端口均直接生效，无需重建容器。
-- 数据与证书持久化在 `./data` 目录（映射至容器内 `/etc/shoes-panel`）。
+- 数据与证书持久化在 `./data` 目录（映射至容器内 `/etc/shoes-panel`）；内置 `/health` 健康检查端点（不受 `panel_base_path` 影响）。
+- 常用环境变量：`SHOES_PANEL_DATA`（数据目录）、`SHOES_PANEL_DB_URL` / `DATABASE_URL`（PostgreSQL 连接串）、`PANEL_PORT`（仅首次初始化种子端口，后续请在面板设置修改）、`RUST_LOG`（面板日志级别）、`SHOES_LOG`（`shoes` 子进程日志级别）。
 - 首次启动默认地址：`http://<服务器IP>:54321/`，默认账号密码：`admin` / `admin`（**首次登录后请立即在「面板设置」修改密码与访问根路径**）。
 
 ### 方式三：直接下载各系统预编译包（[GitHub Releases](https://github.com/huangming774/shoes-ui/releases)）
@@ -209,7 +213,7 @@ docker compose up -d
 
 ### 方式四：从源码手动编译
 
-环境要求：Node.js 20+、Rust 1.80+，并自行准备 [cfal/shoes](https://github.com/cfal/shoes/releases) 可执行文件。
+环境要求：Node.js 20+、Rust 1.87+，并自行准备 [cfal/shoes](https://github.com/cfal/shoes/releases) 可执行文件。
 
 ```bash
 # 1. 构建前端静态资源
@@ -287,13 +291,17 @@ shoes-ui/
 │   ├── process.rs       # shoes 子进程生命周期守护、核心事件记录与环形日志缓冲
 │   ├── monitor.rs       # 1 秒级连接流量增量、Linux /proc 网络健康、24h 分钟聚合、负载告警与配额自动停用
 │   ├── crypto_util.rs   # Argon2 哈希、Reality X25519、WireGuard 密钥、SS2022、mTLS 客户端证书与自签证书生成
-│   ├── auth.rs          # 会话鉴权与登录防爆破锁定
-│   └── api.rs           # REST API 路由（含 2FA / Telegram / 集群 / 出口检测 / REALITY 探测 / 批量操作 / 3x-ui 迁移）与 rust-embed 前端服务
-├── web/                 # Vue 3 + Vite + Ant Design Vue + vue-i18n 10 国语言前端 (含 فارسی RTL)
-├── deploy/              # systemd 服务单元模板
+│   ├── auth.rs          # 按 IP 隔离登录防爆破锁定与会话管理
+│   ├── state.rs         # 全局运行时共享状态、公网 IP 自动探测与动态 TLS 配置
+│   └── api.rs           # REST API 路由（含 /health、CSRF/安全响应头、2FA、Telegram、集群脱敏导出、出口检测与 3x-ui 迁移）与 rust-embed 前端服务
+├── web/                 # Vue 3 + Vite（按需分包）+ Ant Design Vue + vue-i18n 10 国语言前端 (含 فارسی RTL)
+├── deploy/              # systemd 服务单元模板与多架构发布 Dockerfile.release
+├── build.rs             # 前端静态构建产物增量监听脚本
+├── Cross.toml           # 多架构跨平台编译镜像锁定配置
+├── CHANGELOG.md         # 版本变更日志
 ├── install.sh           # Linux VPS 一键安装与 s-ui 运维菜单脚本
-├── Dockerfile           # 多阶段构建镜像配置
-└── docker-compose.yml   # Docker Compose 编排文件
+├── Dockerfile           # 多阶段构建镜像配置（含 .dockerignore 与 HEALTHCHECK）
+└── docker-compose.yml   # Docker Compose 编排文件（含可选 postgres profile）
 ```
 
 ---

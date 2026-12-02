@@ -6,10 +6,16 @@
 /web/node_modules/
 /web/dist/
 
-# Runtime SQLite & temporary configs
+# Runtime SQLite, secrets & temporary configs
 *.db
 *.db-shm
 *.db-wal
 *.yaml.tmp
+database.json
+.env
+.env.*
+*.pem
+*.key
+*.crt
 .DS_Store
 Thumbs.db

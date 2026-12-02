@@ -206,13 +206,12 @@ pub async fn send_backup_to_telegram(
         return Err(anyhow!("Telegram Chat ID is empty"));
     }
 
-    let base = api_base_override
-        .unwrap_or("https://api.telegram.org")
-        .trim_end_matches('/');
+    let base = crate::telegram::validate_tg_api_base(api_base_override.unwrap_or(""))?;
     let url = format!("{base}/bot{token}/sendDocument");
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent(format!("shoes-panel/{}", env!("CARGO_PKG_VERSION")))
         .build()?;
 
@@ -498,15 +497,26 @@ pub fn verify_sha256_against_sums(sums_text: &str, filename: &str, bytes: &[u8])
     let expected = sums_text.lines().find_map(|line| {
         let mut parts = line.split_whitespace();
         let hash = parts.next()?;
-        let fname = parts.next()?.trim_start_matches('*');
-        if fname == filename || fname.ends_with(&format!("/{filename}")) {
-            Some(hash.to_ascii_lowercase())
-        } else {
-            None
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        match parts.next() {
+            Some(raw_fname) => {
+                let fname = raw_fname.trim_start_matches('*');
+                if fname == filename || fname.ends_with(&format!("/{filename}")) {
+                    Some(hash.to_ascii_lowercase())
+                } else {
+                    None
+                }
+            }
+            // Single-asset `.sha256` file containing only the hex digest
+            None => Some(hash.to_ascii_lowercase()),
         }
     });
     let Some(expected_hex) = expected else {
-        return Ok(());
+        return Err(anyhow!(
+            "SHA-256 checksum entry for '{filename}' not found in release checksums file"
+        ));
     };
     let actual_hex = hex::encode(digest::digest(&digest::SHA256, bytes).as_ref());
     if actual_hex != expected_hex {
@@ -830,15 +840,23 @@ pub async fn upgrade_panel_binary(state: Arc<AppState>) -> Result<UpgradeResult>
         .bytes()
         .await?;
 
-    // Verify SHA-256 against SHA256SUMS.txt if present in the release
-    if let Some(sums_asset) = rel.assets.iter().find(|a| a.name == "SHA256SUMS.txt") {
-        if let Ok(resp) = client.get(&sums_asset.browser_download_url).send().await {
-            if resp.status().is_success() {
-                if let Ok(sums_text) = resp.text().await {
-                    verify_sha256_against_sums(&sums_text, &asset.name, &bytes)?;
-                }
-            }
-        }
+    // Strictly verify SHA-256 against SHA256SUMS.txt when present in the release
+    if let Some(sums_asset) = rel
+        .assets
+        .iter()
+        .find(|a| a.name == "SHA256SUMS.txt" || a.name == "SHA256SUMS")
+    {
+        let sums_text = client
+            .get(&sums_asset.browser_download_url)
+            .send()
+            .await
+            .with_context(|| format!("Failed to download {}", sums_asset.name))?
+            .error_for_status()
+            .with_context(|| format!("{} returned error status", sums_asset.name))?
+            .text()
+            .await
+            .with_context(|| format!("Failed to read {}", sums_asset.name))?;
+        verify_sha256_against_sums(&sums_text, &asset.name, &bytes)?;
     }
 
     let tmp_dir = tempfile::tempdir()?;
@@ -930,6 +948,29 @@ pub async fn upgrade_shoes_binary(state: Arc<AppState>) -> Result<UpgradeResult>
         .error_for_status()?
         .bytes()
         .await?;
+
+    // Strictly verify SHA-256 against release checksum file when published by cfal/shoes
+    let per_asset_sha = format!("{}.sha256", asset.name);
+    let per_asset_sha256sum = format!("{}.sha256sum", asset.name);
+    if let Some(sums_asset) = rel.assets.iter().find(|a| {
+        a.name == "SHA256SUMS.txt"
+            || a.name == "SHA256SUMS"
+            || a.name == "checksums.txt"
+            || a.name == per_asset_sha
+            || a.name == per_asset_sha256sum
+    }) {
+        let sums_text = client
+            .get(&sums_asset.browser_download_url)
+            .send()
+            .await
+            .with_context(|| format!("Failed to download {}", sums_asset.name))?
+            .error_for_status()
+            .with_context(|| format!("{} returned error status", sums_asset.name))?
+            .text()
+            .await
+            .with_context(|| format!("Failed to read {}", sums_asset.name))?;
+        verify_sha256_against_sums(&sums_text, &asset.name, &bytes)?;
+    }
 
     let tmp_dir = tempfile::tempdir()?;
     let archive_path = tmp_dir.path().join(&asset.name);
@@ -2568,6 +2609,210 @@ fn convert_3xui_inbound_obj(
                 }
             }
         }
+        "anytls" => {
+            if let Some(arr) = settings["users"]
+                .as_array()
+                .or_else(|| settings["clients"].as_array())
+            {
+                for (ci, c) in arr.iter().enumerate() {
+                    let pwd = c["password"]
+                        .as_str()
+                        .or_else(|| c["pass"].as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if pwd.is_empty() {
+                        continue;
+                    }
+                    let cname = c["name"]
+                        .as_str()
+                        .or_else(|| c["email"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("{remark_base}-{}", ci + 1));
+                    let sub_id = c["subId"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("default")
+                        .to_string();
+                    parsed_clients.push(ClientRecord {
+                        name: cname,
+                        enable: c["enable"].as_bool().unwrap_or(true),
+                        password: pwd,
+                        sub_id,
+                        expiry_time: c["expiryTime"].as_i64().unwrap_or(0).max(0),
+                        total_quota_bytes: c["totalGB"].as_i64().unwrap_or(0).max(0),
+                        ..Default::default()
+                    });
+                }
+            }
+            if parsed_clients.is_empty() {
+                let single_pwd = settings["password"].as_str().unwrap_or("").trim();
+                if !single_pwd.is_empty() {
+                    parsed_clients.push(ClientRecord {
+                        name: remark_base.clone(),
+                        enable: true,
+                        password: single_pwd.to_string(),
+                        sub_id: "default".to_string(),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        "hysteria2" => {
+            ss.network = "quic".to_string();
+            if ss.security == "none" {
+                ss.security = "tls".to_string();
+            }
+            if let Some(obfs) = settings.get("obfs") {
+                if !obfs["type"].as_str().unwrap_or("").trim().is_empty() {
+                    warnings.push(
+                        "Hysteria2 obfs (salamander) is not supported by shoes server; ignored"
+                            .to_string(),
+                    );
+                }
+            }
+            if let Some(pr) = settings["port_range"]
+                .as_str()
+                .or_else(|| settings["ports"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ps.port_range = pr.to_string();
+            }
+            if let Some(arr) = settings["users"]
+                .as_array()
+                .or_else(|| settings["clients"].as_array())
+            {
+                for (ci, c) in arr.iter().enumerate() {
+                    let pwd = c["password"]
+                        .as_str()
+                        .or_else(|| c["auth"].as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if pwd.is_empty() {
+                        continue;
+                    }
+                    let cname = c["name"]
+                        .as_str()
+                        .or_else(|| c["email"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("{remark_base}-{}", ci + 1));
+                    let sub_id = c["subId"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("default")
+                        .to_string();
+                    parsed_clients.push(ClientRecord {
+                        name: cname,
+                        enable: c["enable"].as_bool().unwrap_or(true),
+                        password: pwd,
+                        sub_id,
+                        expiry_time: c["expiryTime"].as_i64().unwrap_or(0).max(0),
+                        total_quota_bytes: c["totalGB"].as_i64().unwrap_or(0).max(0),
+                        ..Default::default()
+                    });
+                }
+            }
+            if parsed_clients.is_empty() {
+                let single_pwd = settings["password"]
+                    .as_str()
+                    .or_else(|| settings["auth"].as_str())
+                    .unwrap_or("")
+                    .trim();
+                if !single_pwd.is_empty() {
+                    parsed_clients.push(ClientRecord {
+                        name: remark_base.clone(),
+                        enable: true,
+                        password: single_pwd.to_string(),
+                        sub_id: "default".to_string(),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        "tuic" => {
+            ss.network = "quic".to_string();
+            if ss.security == "none" {
+                ss.security = "tls".to_string();
+            }
+            if let Some(pr) = settings["port_range"]
+                .as_str()
+                .or_else(|| settings["ports"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ps.port_range = pr.to_string();
+            }
+            if let Some(arr) = settings["users"]
+                .as_array()
+                .or_else(|| settings["clients"].as_array())
+            {
+                for (ci, c) in arr.iter().enumerate() {
+                    let uid = c["uuid"]
+                        .as_str()
+                        .or_else(|| c["id"].as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let pwd = c["password"].as_str().unwrap_or("").trim().to_string();
+                    if uid.is_empty() && pwd.is_empty() {
+                        continue;
+                    }
+                    let cname = c["name"]
+                        .as_str()
+                        .or_else(|| c["email"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("{remark_base}-{}", ci + 1));
+                    let sub_id = c["subId"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("default")
+                        .to_string();
+                    parsed_clients.push(ClientRecord {
+                        name: cname,
+                        enable: c["enable"].as_bool().unwrap_or(true),
+                        uuid: if uid.is_empty() { generate_uuid() } else { uid },
+                        password: pwd,
+                        sub_id,
+                        expiry_time: c["expiryTime"].as_i64().unwrap_or(0).max(0),
+                        total_quota_bytes: c["totalGB"].as_i64().unwrap_or(0).max(0),
+                        ..Default::default()
+                    });
+                }
+            }
+            if parsed_clients.is_empty() {
+                let single_uid = settings["uuid"]
+                    .as_str()
+                    .or_else(|| settings["id"].as_str())
+                    .unwrap_or("")
+                    .trim();
+                let single_pwd = settings["password"].as_str().unwrap_or("").trim();
+                if !single_uid.is_empty() || !single_pwd.is_empty() {
+                    parsed_clients.push(ClientRecord {
+                        name: remark_base.clone(),
+                        enable: true,
+                        uuid: if single_uid.is_empty() {
+                            generate_uuid()
+                        } else {
+                            single_uid.to_string()
+                        },
+                        password: single_pwd.to_string(),
+                        sub_id: "default".to_string(),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
         _ => {}
     }
 
@@ -2618,11 +2863,7 @@ fn convert_3xui_inbound_obj(
             c.name,
             port.saturating_add(ci as u16)
         ));
-        let r = if ci == 0 {
-            format!("{}-{}", remark_base, c.name)
-        } else {
-            format!("{}-{}", remark_base, c.name)
-        };
+        let r = format!("{}-{}", remark_base, c.name);
         split_out.push((
             make_base(r, port.saturating_add(ci as u16), vec![c]),
             w,
@@ -2909,4 +3150,72 @@ pub fn parse_migration_inbounds(
         items,
         skipped,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_verification_rejects_missing_asset_and_mismatch() {
+        let payload = b"shoes-panel-binary-bytes";
+        let actual_hex = hex::encode(digest::digest(&digest::SHA256, payload).as_ref());
+        let sums = format!("{actual_hex}  shoes-panel-linux.tar.gz\n");
+        assert!(verify_sha256_against_sums(&sums, "shoes-panel-linux.tar.gz", payload).is_ok());
+        // Missing filename must now fail rather than silently passing
+        assert!(verify_sha256_against_sums(&sums, "other-file.tar.gz", payload).is_err());
+        // Tampered bytes must fail
+        assert!(verify_sha256_against_sums(&sums, "shoes-panel-linux.tar.gz", b"tampered").is_err());
+        // Single-file .sha256 digest without filename works
+        assert!(verify_sha256_against_sums(&actual_hex, "shoes-linux.tar.gz", payload).is_ok());
+    }
+
+    #[test]
+    fn migration_3xui_preserves_hysteria2_tuic_anytls_credentials() {
+        let payload = serde_json::json!([
+            {
+                "remark": "hy2-node",
+                "protocol": "hysteria2",
+                "port": 4430,
+                "settings": { "password": "my-hy2-secret-password", "port_range": "20000-20100" }
+            },
+            {
+                "remark": "tuic-node",
+                "protocol": "tuic",
+                "port": 4431,
+                "settings": {
+                    "users": [
+                        { "name": "alice", "uuid": "11111111-1111-1111-1111-111111111111", "password": "tuic-alice-password" }
+                    ]
+                }
+            },
+            {
+                "remark": "anytls-node",
+                "protocol": "anytls",
+                "port": 4432,
+                "settings": {
+                    "users": [
+                        { "name": "u1", "password": "anytls-user1-pw" },
+                        { "name": "u2", "password": "anytls-user2-pw" }
+                    ]
+                }
+            }
+        ])
+        .to_string();
+
+        let prev = parse_migration_inbounds(&payload, &[]).unwrap();
+        assert_eq!(prev.items.len(), 3);
+        assert_eq!(prev.items[0].inbound.protocol, "hysteria2");
+        assert_eq!(prev.items[0].inbound.protocol_settings.port_range, "20000-20100");
+        assert_eq!(prev.items[0].inbound.clients[0].password, "my-hy2-secret-password");
+
+        assert_eq!(prev.items[1].inbound.protocol, "tuic");
+        assert_eq!(prev.items[1].inbound.clients[0].uuid, "11111111-1111-1111-1111-111111111111");
+        assert_eq!(prev.items[1].inbound.clients[0].password, "tuic-alice-password");
+
+        assert_eq!(prev.items[2].inbound.protocol, "anytls");
+        assert_eq!(prev.items[2].inbound.clients.len(), 2);
+        assert_eq!(prev.items[2].inbound.clients[0].password, "anytls-user1-pw");
+        assert_eq!(prev.items[2].inbound.clients[1].password, "anytls-user2-pw");
+    }
 }

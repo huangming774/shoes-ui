@@ -13,20 +13,32 @@ on:
         type: boolean
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
   CROSS_VERSION: 0.2.5
 
 jobs:
-  # 1. Build Vue 3 SPA once and share across all OS/arch targets
+  # 1. Build Vue 3 SPA, verify i18n parity & version-tag sync
   build-web:
-    name: Build Web Frontend
+    name: Build Web Frontend & Verify
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+
+      - name: Verify Tag Matches Cargo.toml & package.json
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          TAG_BASE="${TAG_VER%%-*}"
+          CARGO_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          WEB_VER="$(node -p "require('./web/package.json').version")"
+          echo "Tag=${TAG_VER} (base=${TAG_BASE}) Cargo=${CARGO_VER} Web=${WEB_VER}"
+          if [[ "$TAG_BASE" != "$CARGO_VER" || "$TAG_BASE" != "$WEB_VER" ]]; then
+            echo "Version mismatch between git tag, Cargo.toml, and web/package.json!" >&2
+            exit 1
+          fi
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -35,11 +47,26 @@ jobs:
           cache: 'npm'
           cache-dependency-path: web/package-lock.json
 
-      - name: Build Production SPA
+      - name: Check i18n Parity & Build Production SPA
         working-directory: web
         run: |
           npm ci
+          npm run check:i18n
           npm run build
+
+      - name: Setup Rust & Run Pre-Release Tests
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Pre-Release Clippy & Test Gate
+        run: |
+          bash -n install.sh
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
 
       - name: Upload Web Dist
         uses: actions/upload-artifact@v4
@@ -63,7 +90,7 @@ jobs:
             archive: tar.gz
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
-            use_cross: false
+            use_cross: true
             archive: tar.gz
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04
@@ -141,6 +168,10 @@ jobs:
           if [[ "${{ matrix.archive }}" == "zip" ]]; then
             cp "target/${TARGET}/release/shoes-panel.exe" package/
             7z a -tzip "artifacts/shoes-panel-${TARGET}.zip" ./package/*
+          elif [[ "${TARGET}" == *apple-darwin* ]]; then
+            cp "target/${TARGET}/release/shoes-panel" package/
+            chmod +x package/shoes-panel
+            tar -czf "artifacts/shoes-panel-${TARGET}.tar.gz" -C package shoes-panel LICENSE README.md README_EN.md
           else
             cp "target/${TARGET}/release/shoes-panel" package/
             cp install.sh package/
@@ -163,6 +194,8 @@ jobs:
     needs: build-binaries
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - name: Download All Built Packages
         uses: actions/download-artifact@v4
@@ -178,22 +211,33 @@ jobs:
           sha256sum shoes-panel-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Compute Release Metadata
+        id: relmeta
+        run: |
+          echo "repo_lower=$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+          if [[ "${{ github.ref_name }}" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: release-assets/*
+          prerelease: ${{ steps.relmeta.outputs.prerelease == 'true' }}
           generate_release_notes: true
           body: |
             ### Quick Linux VPS Install (systemd)
             ```bash
-            bash <(curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh)
+            bash <(curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/install.sh)
             ```
 
             ### Docker Multi-Arch Image (`linux/amd64` & `linux/arm64`)
             ```bash
             docker run -d --name shoes-panel --net=host --restart=unless-stopped \
               -v ./data:/etc/shoes-panel \
-              ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+              ghcr.io/${{ steps.relmeta.outputs.repo_lower }}:${{ github.ref_name }}
             ```
 
   # 4. Build & Push Multi-Arch (amd64 + arm64) Docker Image to GHCR
@@ -202,6 +246,9 @@ jobs:
     needs: build-binaries
     if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_docker == true
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
 
@@ -238,7 +285,11 @@ jobs:
         run: |
           IMAGE="ghcr.io/$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')"
           if [[ "${{ github.ref_type }}" == "tag" ]]; then
-            echo "tags=${IMAGE}:${{ github.ref_name }},${IMAGE}:latest" >> "$GITHUB_OUTPUT"
+            if [[ "${{ github.ref_name }}" == *-* ]]; then
+              echo "tags=${IMAGE}:${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+            else
+              echo "tags=${IMAGE}:${{ github.ref_name }},${IMAGE}:latest" >> "$GITHUB_OUTPUT"
+            fi
           else
             echo "tags=${IMAGE}:edge" >> "$GITHUB_OUTPUT"
           fi
@@ -250,3 +301,7 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ github.ref_name }}
+            org.opencontainers.image.licenses=Apache-2.0

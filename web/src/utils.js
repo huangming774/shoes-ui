@@ -11,19 +11,64 @@ export function formatSpeed(bytesPerSec) {
   return `${formatBytes(bytesPerSec, 1)}/s`;
 }
 
-export function formatDuration(totalSecs, isZh = true) {
+const DURATION_UNITS = {
+  zh: ['天', '小时', '分', '秒'],
+  'zh-TW': ['天', '小時', '分', '秒'],
+  ja: ['日', '時間', '分', '秒'],
+  ko: ['일', '시간', '분', '초'],
+  ru: ['д', 'ч', 'м', 'с'],
+  fa: ['روز', 'ساعت', 'دقیقه', 'ثانیه'],
+  tr: ['g', 'sa', 'dk', 'sn'],
+  vi: ['ng', 'g', 'p', 's'],
+  es: ['d', 'h', 'm', 's'],
+  en: ['d', 'h', 'm', 's'],
+};
+
+export function formatDuration(totalSecs, localeOrIsZh = 'en') {
   const s = Math.max(0, Math.floor(Number(totalSecs || 0)));
   const days = Math.floor(s / 86400);
   const hours = Math.floor((s % 86400) / 3600);
   const mins = Math.floor((s % 3600) / 60);
   const secs = s % 60;
-  if (days > 0) {
-    return isZh ? `${days}天 ${hours}小时 ${mins}分` : `${days}d ${hours}h ${mins}m`;
-  }
-  if (hours > 0) {
-    return isZh ? `${hours}小时 ${mins}分 ${secs}秒` : `${hours}h ${mins}m ${secs}s`;
-  }
-  return isZh ? `${mins}分 ${secs}秒` : `${mins}m ${secs}s`;
+  const code =
+    typeof localeOrIsZh === 'boolean'
+      ? localeOrIsZh
+        ? 'zh'
+        : 'en'
+      : String(localeOrIsZh || 'en');
+  const [uD, uH, uM, uS] = DURATION_UNITS[code] || DURATION_UNITS.en;
+  if (days > 0) return `${days}${uD} ${hours}${uH} ${mins}${uM}`;
+  if (hours > 0) return `${hours}${uH} ${mins}${uM} ${secs}${uS}`;
+  return `${mins}${uM} ${secs}${uS}`;
+}
+
+export function buildPanelRedirectUrl(info) {
+  const scheme = info?.target_scheme || window.location.protocol.replace(':', '');
+  const rawPort = info?.target_port != null && info?.target_port !== ''
+    ? String(info.target_port)
+    : window.location.port;
+  const isDefaultPort =
+    !rawPort ||
+    (scheme === 'http' && rawPort === '80') ||
+    (scheme === 'https' && rawPort === '443');
+  const portPart = isDefaultPort ? '' : `:${rawPort}`;
+  const bp = info?.target_base_path || window.__SHOES_BASE__ || '/';
+  const suffix = bp === '/' ? '/' : `${bp.replace(/\/+$/, '')}/`;
+  const host = window.location.hostname;
+  const hostFmt = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+  return `${scheme}://${hostFmt}${portPart}${suffix}`;
+}
+
+export function downloadTextFile(filename, content, mime = 'text/plain;charset=utf-8') {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
 }
 
 export async function copyText(text) {

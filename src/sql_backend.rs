@@ -477,33 +477,88 @@ pub fn rewrite_placeholders_for_pg(sql: &str) -> String {
     let mut i = 0;
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
 
     while i < bytes.len() {
         let b = bytes[i];
+        if in_line_comment {
+            if let Some(ch) = sql[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+                if ch == '\n' {
+                    in_line_comment = false;
+                }
+            } else {
+                break;
+            }
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                out.push_str("*/");
+                i += 2;
+                in_block_comment = false;
+                continue;
+            }
+            if let Some(ch) = sql[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+            continue;
+        }
         if in_single {
-            out.push(b as char);
             if b == b'\'' {
                 if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    out.push('\'');
+                    out.push_str("''");
                     i += 2;
                     continue;
                 }
+                out.push('\'');
+                i += 1;
                 in_single = false;
+                continue;
             }
-            i += 1;
+            if let Some(ch) = sql[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
             continue;
         }
         if in_double {
-            out.push(b as char);
             if b == b'"' {
                 if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                    out.push('"');
+                    out.push_str("\"\"");
                     i += 2;
                     continue;
                 }
+                out.push('"');
+                i += 1;
                 in_double = false;
+                continue;
             }
-            i += 1;
+            if let Some(ch) = sql[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+            continue;
+        }
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            in_line_comment = true;
+            out.push_str("--");
+            i += 2;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            in_block_comment = true;
+            out.push_str("/*");
+            i += 2;
             continue;
         }
         if b == b'\'' {
@@ -1090,6 +1145,11 @@ impl SqlBackend {
         }
         let conn = Connection::open(db_path)
             .with_context(|| format!("failed to open sqlite db at {}", db_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600));
+        }
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA foreign_keys = ON;
@@ -1108,6 +1168,11 @@ impl SqlBackend {
         }
         let conn = Connection::open(db_path)
             .with_context(|| format!("failed to open sqlite db at {}", db_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600));
+        }
         conn.execute_batch(
             "PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
@@ -1502,6 +1567,13 @@ mod tests {
                 "SELECT '?1', \"col?2\" FROM t WHERE a = ?1 AND b = ?12 AND c = 'it''s ?3'"
             ),
             "SELECT '?1', \"col?2\" FROM t WHERE a = $1 AND b = $12 AND c = 'it''s ?3'"
+        );
+        // UTF-8 multi-byte chars inside single/double quotes and SQL comments must stay intact
+        assert_eq!(
+            rewrite_placeholders_for_pg(
+                "SELECT '🇭🇰 香港节点 ?1', \"中文列名?2\" -- ?3 注释\nFROM t /* 块注释 ?4 */ WHERE x = ?1"
+            ),
+            "SELECT '🇭🇰 香港节点 ?1', \"中文列名?2\" -- ?3 注释\nFROM t /* 块注释 ?4 */ WHERE x = $1"
         );
         assert_eq!(
             mask_db_url("postgres://postgres:123@127.0.0.1:5432/shoesui"),

@@ -4,7 +4,9 @@ use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::crypto_util::{generate_random_alnum, generate_uuid, hash_password, verify_password};
+use crate::crypto_util::{
+    generate_random_alnum, generate_uuid, hash_password, verify_password, verify_password_dummy,
+};
 use crate::models::{
     CertificateRecord, ClientRecord, ClusterLocalConfig, ClusterNodeRecord, CoreGlobalSettings,
     DnsGroupRecord, Inbound, InboundTotals, OutboundGroupRecord, PanelSettings, RoutingRuleRecord,
@@ -28,6 +30,144 @@ const CURRENT_SCHEMA_VERSION: &str = "2";
 const ALL_TABLES_LOCK_SQL: &str = "LOCK TABLE users, core_minutes, core_events, daily_traffic, settings, inbounds, clients, certificates, outbound_groups, routing_rules, dns_groups, rule_source_groups, subscriptions, cluster_nodes IN EXCLUSIVE MODE";
 
 #[derive(Debug, Clone, Default)]
+pub struct QuotaEnforcementOutcome {
+    pub disabled_tags: Vec<String>,
+    pub reenabled_tags: Vec<String>,
+}
+
+const MAX_BACKUP_ASSET_BYTES: u64 = 512 * 1024;
+const MAX_BACKUP_ASSETS_TOTAL_BYTES: u64 = 10 * 1024 * 1024;
+const BACKUP_ASSET_DIRS: &[&str] = &["certs", "acme", "acme-ip"];
+
+fn collect_cert_assets(data_dir: &Path) -> Vec<(String, Vec<u8>)> {
+    fn walk(
+        base: &Path,
+        dir: &Path,
+        out: &mut Vec<(String, Vec<u8>)>,
+        total_bytes: &mut u64,
+    ) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                walk(base, &path, out, total_bytes);
+            } else if meta.is_file() {
+                let len = meta.len();
+                if len == 0
+                    || len > MAX_BACKUP_ASSET_BYTES
+                    || total_bytes.saturating_add(len) > MAX_BACKUP_ASSETS_TOTAL_BYTES
+                {
+                    continue;
+                }
+                if let (Ok(rel), Ok(bytes)) = (path.strip_prefix(base), std::fs::read(&path)) {
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    *total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+                    out.push((rel_str, bytes));
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut total_bytes = 0u64;
+    for sub in BACKUP_ASSET_DIRS {
+        let dir = data_dir.join(sub);
+        if dir.is_dir() {
+            walk(data_dir, &dir, &mut out, &mut total_bytes);
+        }
+    }
+    out
+}
+
+fn embed_cert_assets_into_sqlite(sqlite_path: &Path, data_dir: &Path) -> Result<()> {
+    let assets = collect_cert_assets(data_dir);
+    if assets.is_empty() {
+        return Ok(());
+    }
+    let mut conn = Connection::open(sqlite_path)?;
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS backup_cert_assets (
+            rel_path TEXT PRIMARY KEY,
+            content BLOB NOT NULL
+        );
+        DELETE FROM backup_cert_assets;",
+    )?;
+    {
+        let mut stmt = tx.prepare(
+            "INSERT OR REPLACE INTO backup_cert_assets (rel_path, content) VALUES (?1, ?2)",
+        )?;
+        for (rel_path, content) in assets {
+            stmt.execute(rusqlite::params![rel_path, content])?;
+        }
+    }
+    tx.commit()?;
+    conn.execute_batch("PRAGMA journal_mode = DELETE;")?;
+    Ok(())
+}
+
+fn is_safe_asset_rel_path(rel_path: &str) -> bool {
+    if rel_path.is_empty() || rel_path.contains('\\') || rel_path.starts_with('/') {
+        return false;
+    }
+    let Some(first) = rel_path.split('/').next() else {
+        return false;
+    };
+    if !BACKUP_ASSET_DIRS.contains(&first) {
+        return false;
+    }
+    rel_path
+        .split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != ".." && !seg.contains(':'))
+}
+
+fn restore_cert_assets_from_sqlite(src_conn: &Connection, data_dir: &Path) -> Result<usize> {
+    let table_exists: i64 = src_conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='backup_cert_assets'",
+        [],
+        |r| r.get(0),
+    )?;
+    if table_exists == 0 {
+        return Ok(0);
+    }
+    let mut stmt =
+        src_conn.prepare("SELECT rel_path, content FROM backup_cert_assets")?;
+    let mut rows = stmt.query([])?;
+    let mut restored = 0usize;
+    let mut total_bytes = 0u64;
+    while let Some(row) = rows.next()? {
+        let rel_path: String = row.get(0)?;
+        let content: Vec<u8> = row.get(1)?;
+        if !is_safe_asset_rel_path(&rel_path) {
+            continue;
+        }
+        let len = content.len() as u64;
+        if len > MAX_BACKUP_ASSET_BYTES
+            || total_bytes.saturating_add(len) > MAX_BACKUP_ASSETS_TOTAL_BYTES
+        {
+            continue;
+        }
+        total_bytes = total_bytes.saturating_add(len);
+        let dest = data_dir.join(&rel_path);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&dest, &content)?;
+        crate::acme_util::set_private_file_permissions(&dest);
+        restored += 1;
+    }
+    Ok(restored)
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct SubUsageSummary {
     pub matched_nodes: usize,
     pub up_bytes: u64,
@@ -49,8 +189,8 @@ pub struct ClientUsageSummary {
 const HAS_PORT_RANGE_SQLITE: &str = "CASE WHEN json_valid(protocol_settings)
     THEN coalesce(json_extract(protocol_settings, '$.port_range'), '') <> '' ELSE 0 END";
 
-const HAS_PORT_RANGE_PG: &str =
-    "COALESCE(NULLIF(protocol_settings, '')::jsonb ->> 'port_range', '') <> ''";
+const HAS_PORT_RANGE_PG: &str = "CASE WHEN LEFT(LTRIM(protocol_settings), 1) = '{'
+    THEN COALESCE(protocol_settings::jsonb ->> 'port_range', '') <> '' ELSE FALSE END";
 
 fn build_settings_batch_sql(pair_count: usize, update_on_conflict: bool) -> String {
     let mut values = Vec::with_capacity(pair_count);
@@ -336,7 +476,7 @@ impl Database {
         let backend = SqlBackend::open_postgres(url)?;
         let table_exists = backend
             .query_one(
-                "SELECT CASE WHEN to_regclass('public.users') IS NULL THEN 0 ELSE 1 END",
+                "SELECT CASE WHEN to_regclass('users') IS NULL THEN 0 ELSE 1 END",
                 sql_params![],
             )?
             .get_i64(0)?;
@@ -540,7 +680,7 @@ impl Database {
                 DbKind::Postgres => self
                     .backend
                     .query_one(
-                        "SELECT CASE WHEN to_regclass('public.settings') IS NULL THEN 0 ELSE 1 END",
+                        "SELECT CASE WHEN to_regclass('settings') IS NULL THEN 0 ELSE 1 END",
                         sql_params![],
                     )?
                     .get_i64(0)?
@@ -877,7 +1017,7 @@ impl Database {
                         CREATE INDEX IF NOT EXISTS idx_inbounds_quota ON inbounds(id)
                             WHERE enable = 1 AND total_quota_bytes > 0;
                         CREATE INDEX IF NOT EXISTS idx_inbounds_port_range ON inbounds(id)
-                            WHERE COALESCE(NULLIF(protocol_settings, '')::jsonb ->> 'port_range', '') <> '';
+                            WHERE CASE WHEN LEFT(LTRIM(protocol_settings), 1) = '{' THEN COALESCE(protocol_settings::jsonb ->> 'port_range', '') <> '' ELSE FALSE END;
 
                         CREATE TABLE IF NOT EXISTS clients (
                             id BIGSERIAL PRIMARY KEY,
@@ -1084,6 +1224,9 @@ impl Database {
     // ==================== Auth & Users ====================
 
     pub fn verify_user(&self, username: &str, password: &str) -> Result<bool> {
+        if password.len() > 1024 {
+            return Ok(false);
+        }
         let hash = self
             .backend
             .query_opt(
@@ -1094,7 +1237,10 @@ impl Database {
             .transpose()?;
         Ok(match hash {
             Some(h) => verify_password(password, &h),
-            None => false,
+            None => {
+                verify_password_dummy(password);
+                false
+            }
         })
     }
 
@@ -1137,6 +1283,9 @@ impl Database {
         }
         if changing_password && new_password.len() < 4 {
             return Err(anyhow!("Password must be at least 4 characters"));
+        }
+        if changing_password && new_password.len() > 1024 {
+            return Err(anyhow!("Password must be at most 1024 characters"));
         }
         let row = self.backend.query_one(
             "SELECT id, username, password_hash FROM users ORDER BY id ASC LIMIT 1",
@@ -1327,6 +1476,8 @@ impl Database {
             }
         }
 
+        embed_cert_assets_into_sqlite(&stage_path, &self.data_dir)?;
+
         crate::acme_util::set_private_file_permissions(&stage_path);
         let size = std::fs::metadata(&stage_path)?.len();
         std::fs::rename(&stage_path, dest_path).with_context(|| {
@@ -1337,16 +1488,10 @@ impl Database {
     }
 
     pub fn backup_snapshot(&self) -> Result<Vec<u8>> {
-        if let Some(res) = self.backend.with_sqlite_conn(|conn| {
-            let snapshot = conn.serialize(rusqlite::DatabaseName::Main)?;
-            Ok(snapshot.to_vec())
-        }) {
-            return res;
-        }
         let staging = tempfile::tempdir_in(&self.data_dir)?;
-        let temp_path = staging.path().join("pg-export.db");
+        let temp_path = staging.path().join("snapshot-export.db");
         self.backup_to_file(&temp_path)?;
-        std::fs::read(&temp_path).context("failed to read streamed PostgreSQL snapshot")
+        std::fs::read(&temp_path).context("failed to read streamed backup snapshot")
     }
 
     /// Validates an uploaded SQLite backup image, creates a safety pre-restore snapshot,
@@ -1471,14 +1616,18 @@ impl Database {
                         std::fs::rename(&pre_stage_path, &pre_path)?;
                         crate::acme_util::set_private_file_permissions(&pre_path);
 
-                        let backup = rusqlite::backup::Backup::new(&src_conn, dst_conn)
-                            .context("Failed to initialize SQLite restore backup handle")?;
-                        backup
-                            .run_to_completion(128, std::time::Duration::from_millis(5), None)
-                            .context("SQLite restore failed")?;
+                        {
+                            let backup = rusqlite::backup::Backup::new(&src_conn, dst_conn)
+                                .context("Failed to initialize SQLite restore backup handle")?;
+                            backup
+                                .run_to_completion(128, std::time::Duration::from_millis(5), None)
+                                .context("SQLite restore failed")?;
+                        }
+                        let _ = dst_conn.execute_batch("DROP TABLE IF EXISTS backup_cert_assets;");
                         Ok(())
                     })
                     .transpose()?;
+                let _ = restore_cert_assets_from_sqlite(&src_conn, &self.data_dir)?;
                 Ok(pre_name)
             }
             DbKind::Postgres => {
@@ -1493,7 +1642,7 @@ impl Database {
                 let backup_dir_owned = backup_dir.clone();
                 let pre_path_owned = pre_path.clone();
 
-                self.backend
+                let restored_assets_result = self.backend
                     .transaction(move |tx| {
                         tx.execute(ALL_TABLES_LOCK_SQL, sql_params![])?;
 
@@ -1575,9 +1724,11 @@ impl Database {
                         crate::acme_util::set_private_file_permissions(&pre_stage_path);
                         std::fs::rename(&pre_stage_path, &pre_path_owned)?;
                         crate::acme_util::set_private_file_permissions(&pre_path_owned);
+                        let _ = restore_cert_assets_from_sqlite(&src_conn, &data_dir_owned)?;
                         Ok(())
                     })
-                    .context("PostgreSQL restore transaction failed")?;
+                    .context("PostgreSQL restore transaction failed");
+                restored_assets_result?;
                 Ok(pre_name)
             }
         }
@@ -1684,7 +1835,14 @@ impl Database {
 
     /// Generates a new pending Base32 TOTP secret and returns `(secret_b32, otpauth_uri, account)`.
     /// Does not activate 2FA until `enable_totp` confirms a valid 6-digit code.
+    /// Rejects re-configuration if 2FA is already enabled (must disable with existing 2FA first).
     pub fn begin_totp_setup(&self) -> Result<(String, String, String)> {
+        let (already_enabled, _) = self.get_totp_status()?;
+        if already_enabled {
+            return Err(anyhow!(
+                "2FA is already enabled; disable existing 2FA before configuring a new secret"
+            ));
+        }
         let secret = generate_totp_secret();
         let username = self.get_admin_username()?;
         self.backend.execute(
@@ -1703,6 +1861,20 @@ impl Database {
         let code = code.to_string();
         self.backend.transaction(move |tx| {
             Self::verify_admin_password_tx(tx, &current_password)?;
+
+            let already_enabled = tx
+                .query_opt(
+                    "SELECT value FROM settings WHERE key = 'totp_enabled'",
+                    sql_params![],
+                )?
+                .map(|r| r.get_string(0))
+                .transpose()?
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+            if already_enabled {
+                return Err(anyhow!(
+                    "2FA is already enabled; disable existing 2FA before re-enabling"
+                ));
+            }
 
             let pending = tx
                 .query_opt(
@@ -1894,8 +2066,7 @@ impl Database {
     /// Emergency CLI-only disable (`shoes-panel totp disable` / `s-ui` option 18).
     pub fn disable_totp_force_cli(&self) -> Result<bool> {
         let (was_enabled, _) = self.get_totp_status()?;
-        self.backend
-            .transaction(|tx| Self::clear_totp_fields_tx(tx))?;
+        self.backend.transaction(Self::clear_totp_fields_tx)?;
         Ok(was_enabled)
     }
 
@@ -2832,8 +3003,8 @@ impl Database {
             let existing = inbound.clients.remove(pos);
             Self::normalize_wireguard_client(&inbound, &mut c, &inbound.clients)?;
             c.id = client_id;
-            c.total_quota_bytes = existing.total_quota_bytes;
-            c.expiry_time = existing.expiry_time;
+            c.total_quota_bytes = c.total_quota_bytes.max(0);
+            c.expiry_time = c.expiry_time.max(0);
             Self::write_client_tx(tx, inbound_id, &c, existing.created_at)?;
             Self::require_inbound_tx(tx, inbound_id)
         })
@@ -3114,13 +3285,26 @@ impl Database {
         })
     }
 
-    /// Checks monthly traffic reset, expiry timestamps, and traffic quotas.
-    /// Returns tags of any inbounds that were newly auto-disabled so caller can trigger hot-reload!
+    /// Checks monthly traffic reset, expiry timestamps, and traffic quotas (inbound & client level).
+    /// Returns tags of any inbounds that were newly auto-disabled so caller can trigger hot-reload.
+    #[allow(dead_code)]
     pub fn enforce_quotas_and_expiry(&self) -> Result<Vec<String>> {
-        self.enforce_quotas_at(Utc::now())
+        Ok(self.enforce_quotas_detailed()?.disabled_tags)
     }
 
+    pub fn enforce_quotas_detailed(&self) -> Result<QuotaEnforcementOutcome> {
+        self.enforce_quotas_at_detailed(Utc::now())
+    }
+
+    #[cfg(test)]
     fn enforce_quotas_at(&self, now_dt: chrono::DateTime<Utc>) -> Result<Vec<String>> {
+        Ok(self.enforce_quotas_at_detailed(now_dt)?.disabled_tags)
+    }
+
+    fn enforce_quotas_at_detailed(
+        &self,
+        now_dt: chrono::DateTime<Utc>,
+    ) -> Result<QuotaEnforcementOutcome> {
         let now_ms = now_dt.timestamp_millis();
         let current_month = now_dt.format("%Y-%m").to_string();
         let today = now_dt.date_naive();
@@ -3138,7 +3322,36 @@ impl Database {
             .to_string();
 
         self.backend.transaction(move |tx| {
-            // Catch up after downtime. An empty legacy marker establishes a baseline.
+            // 1. Identify inbounds undergoing an actual monthly traffic reset (non-empty last_reset_month)
+            //    so we also reset their client traffic counters and re-enable quota-exhausted (non-expired) ones.
+            let reset_rows = tx.query_all(
+                "SELECT id, tag, enable, total_quota_bytes, up_bytes, down_bytes, expiry_time
+                 FROM inbounds
+                 WHERE auto_reset_day > 0
+                   AND last_reset_month <> ''
+                   AND last_reset_month < CASE WHEN auto_reset_day <= ?1 THEN ?2 ELSE ?3 END",
+                sql_params![cutoff_day, current_month.clone(), previous_month.clone()],
+            )?;
+            let mut reset_ids: Vec<i64> = Vec::with_capacity(reset_rows.len());
+            let mut reenabled_tags: Vec<String> = Vec::new();
+            let mut reenable_ids: Vec<i64> = Vec::new();
+            for r in &reset_rows {
+                let id = r.get_i64(0)?;
+                let tag = r.get_string(1)?;
+                let enable = r.get_i64(2)?;
+                let quota = r.get_i64(3)?;
+                let up = r.get_i64(4)?;
+                let down = r.get_i64(5)?;
+                let expiry = r.get_i64(6)?;
+                reset_ids.push(id);
+                let not_expired = expiry == 0 || expiry > now_ms;
+                if enable == 0 && quota > 0 && up.saturating_add(down) >= quota && not_expired {
+                    reenable_ids.push(id);
+                    reenabled_tags.push(tag);
+                }
+            }
+
+            // Catch up after downtime. An empty legacy marker establishes a baseline without zeroing.
             tx.execute(
                 "UPDATE inbounds SET
                      up_bytes = CASE WHEN last_reset_month = '' THEN up_bytes ELSE 0 END,
@@ -3149,7 +3362,31 @@ impl Database {
                 sql_params![cutoff_day, current_month, previous_month],
             )?;
 
-            let rows = tx.query_all(
+            if !reset_ids.is_empty() {
+                for chunk in reset_ids.chunks(BATCH_ID_CHUNK) {
+                    let ph = build_in_placeholders(1, chunk.len());
+                    let vals: Vec<SqlVal> = chunk.iter().copied().map(SqlVal::Int).collect();
+                    tx.execute(
+                        &format!("UPDATE clients SET up_bytes = 0, down_bytes = 0 WHERE inbound_id IN ({ph})"),
+                        &vals,
+                    )?;
+                }
+            }
+            if !reenable_ids.is_empty() {
+                for chunk in reenable_ids.chunks(BATCH_ID_CHUNK) {
+                    let ph = build_in_placeholders(2, chunk.len());
+                    let mut vals = Vec::with_capacity(chunk.len() + 1);
+                    vals.push(SqlVal::Int(now_ms));
+                    vals.extend(chunk.iter().copied().map(SqlVal::Int));
+                    tx.execute(
+                        &format!("UPDATE inbounds SET enable = 1, updated_at = ?1 WHERE id IN ({ph})"),
+                        &vals,
+                    )?;
+                }
+            }
+
+            // 2. Disable expired or over-quota inbounds
+            let disabled_inbound_rows = tx.query_all(
                 "UPDATE inbounds SET enable = 0, updated_at = ?1 WHERE id IN (
                     SELECT id FROM inbounds WHERE enable = 1 AND expiry_time > 0 AND expiry_time <= ?1
                     UNION ALL
@@ -3158,7 +3395,53 @@ impl Database {
                  ) RETURNING tag",
                 sql_params![now_ms],
             )?;
-            rows.into_iter().map(|r| r.get_string(0)).collect()
+            let mut disabled_set: HashSet<String> = HashSet::new();
+            let mut disabled_tags: Vec<String> = Vec::new();
+            for r in disabled_inbound_rows {
+                let tag = r.get_string(0)?;
+                if disabled_set.insert(tag.clone()) {
+                    disabled_tags.push(tag);
+                }
+            }
+
+            // 3. Disable expired or over-quota individual clients and mark their parent inbound for reload
+            let disabled_client_rows = tx.query_all(
+                "UPDATE clients SET enable = 0 WHERE id IN (
+                    SELECT id FROM clients WHERE enable = 1 AND expiry_time > 0 AND expiry_time <= ?1
+                    UNION ALL
+                    SELECT id FROM clients WHERE enable = 1 AND total_quota_bytes > 0
+                        AND up_bytes + down_bytes >= total_quota_bytes
+                 ) RETURNING inbound_id",
+                sql_params![now_ms],
+            )?;
+            let mut affected_ib_ids: Vec<i64> = Vec::new();
+            for r in disabled_client_rows {
+                let iid = r.get_i64(0)?;
+                if !affected_ib_ids.contains(&iid) {
+                    affected_ib_ids.push(iid);
+                }
+            }
+            if !affected_ib_ids.is_empty() {
+                for chunk in affected_ib_ids.chunks(BATCH_ID_CHUNK) {
+                    let ph = build_in_placeholders(1, chunk.len());
+                    let vals: Vec<SqlVal> = chunk.iter().copied().map(SqlVal::Int).collect();
+                    let tag_rows = tx.query_all(
+                        &format!("SELECT tag FROM inbounds WHERE enable = 1 AND id IN ({ph})"),
+                        &vals,
+                    )?;
+                    for r in tag_rows {
+                        let tag = r.get_string(0)?;
+                        if disabled_set.insert(tag.clone()) {
+                            disabled_tags.push(tag);
+                        }
+                    }
+                }
+            }
+
+            Ok(QuotaEnforcementOutcome {
+                disabled_tags,
+                reenabled_tags,
+            })
         })
     }
 
@@ -4156,6 +4439,30 @@ impl Database {
     }
 }
 
+pub fn is_blocked_metadata_host(host: &str) -> bool {
+    let h = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if h == "metadata.google.internal" || h == "metadata.goog" || h == "instance-data" {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
+            std::net::IpAddr::V6(v6) => {
+                let segs = v6.segments();
+                // Link-local fe80::/10, unspecified ::, or AWS IPv6 IMDS fd00:ec2::254
+                v6.is_unspecified()
+                    || (segs[0] & 0xffc0) == 0xfe80
+                    || v6.to_string().eq_ignore_ascii_case("fd00:ec2::254")
+            }
+        };
+    }
+    false
+}
+
 pub fn normalize_cluster_api_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -4166,8 +4473,18 @@ pub fn normalize_cluster_api_url(raw: &str) -> Result<String> {
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(anyhow!("Remote panel URL must use http:// or https://"));
     }
-    if parsed.host_str().is_none() {
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(anyhow!(
+            "Remote panel URL must not contain embedded credentials"
+        ));
+    }
+    let Some(host) = parsed.host_str() else {
         return Err(anyhow!("Remote panel URL must include a host"));
+    };
+    if is_blocked_metadata_host(host) {
+        return Err(anyhow!(
+            "Remote panel URL cannot target link-local or cloud metadata hosts"
+        ));
     }
     parsed.set_query(None);
     parsed.set_fragment(None);
@@ -5446,6 +5763,103 @@ mod tests {
         assert!(
             remaining.iter().any(|b| b.filename.starts_with("pre-restore-")),
             "pre-restore safety backups must NOT be pruned"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn p1_client_quota_expiry_monthly_reenable_and_cert_backup_roundtrip() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Database::open(&dir.path().join("panel.db"), dir.path())?;
+
+        // 1. Multi-user AnyTLS inbound with 2 clients; edit client quota/expiry and enforce expiry
+        let ib = db.create_inbound(Inbound {
+            id: 0,
+            tag: String::new(),
+            remark: "AnyTLS-Multi".into(),
+            enable: true,
+            listen: "0.0.0.0".into(),
+            port: 34443,
+            protocol: "anytls".into(),
+            protocol_settings: Default::default(),
+            stream_settings: Default::default(),
+            up_bytes: 0,
+            down_bytes: 0,
+            total_quota_bytes: 1000,
+            expiry_time: 0,
+            auto_reset_day: 1,
+            last_reset_month: String::new(),
+            created_at: 0,
+            updated_at: 0,
+            clients: vec![
+                ClientRecord {
+                    name: "alice".into(),
+                    enable: true,
+                    password: "pw-alice-123".into(),
+                    sub_id: "default".into(),
+                    ..Default::default()
+                },
+                ClientRecord {
+                    name: "bob".into(),
+                    enable: true,
+                    password: "pw-bob-123".into(),
+                    sub_id: "default".into(),
+                    ..Default::default()
+                },
+            ],
+        })?;
+        let mut alice = ib.clients[0].clone();
+        let t_feb = chrono::DateTime::parse_from_rfc3339("2030-02-15T12:00:00Z")?
+            .with_timezone(&Utc);
+        let t_mar = chrono::DateTime::parse_from_rfc3339("2030-03-02T12:00:00Z")?
+            .with_timezone(&Utc);
+        alice.total_quota_bytes = 500;
+        alice.expiry_time = t_feb.timestamp_millis() - 1000;
+        let updated = db.update_client(alice.id, alice)?;
+        assert_eq!(updated.clients[0].total_quota_bytes, 500);
+        assert_eq!(updated.clients[0].expiry_time, t_feb.timestamp_millis() - 1000);
+
+        // First enforce sets baseline month AND auto-disables expired client alice
+        let out1 = db.enforce_quotas_at_detailed(t_feb)?;
+        assert!(out1.disabled_tags.contains(&ib.tag));
+        let refreshed = db.list_inbounds()?;
+        assert!(!refreshed[0].clients[0].enable, "expired client alice must be disabled");
+        assert!(refreshed[0].clients[1].enable, "non-expired client bob must stay enabled");
+
+        // Exhaust inbound quota -> inbound auto-disabled
+        let mut deltas = HashMap::new();
+        deltas.insert(ib.tag.clone(), (600u64, 600u64));
+        db.add_traffic_deltas(&deltas, None)?;
+        let out2 = db.enforce_quotas_at_detailed(t_feb)?;
+        assert!(out2.disabled_tags.contains(&ib.tag));
+        assert!(!db.list_inbounds()?[0].enable);
+
+        // Next month reset clears traffic AND automatically re-enables non-expired quota-disabled inbound
+        let out3 = db.enforce_quotas_at_detailed(t_mar)?;
+        assert!(out3.reenabled_tags.contains(&ib.tag));
+        let after_reset = &db.list_inbounds()?[0];
+        assert!(after_reset.enable, "quota-disabled inbound must re-enable after monthly reset");
+        assert_eq!(after_reset.up_bytes + after_reset.down_bytes, 0);
+
+        // 2. Backup snapshot embeds certs/* PEMs and restore recreates them on a fresh host
+        let cert_dir = dir.path().join("certs");
+        std::fs::create_dir_all(&cert_dir)?;
+        std::fs::write(cert_dir.join("site.crt"), b"-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n")?;
+        std::fs::write(cert_dir.join("site.key"), b"-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----\n")?;
+
+        let snapshot_bytes = db.backup_snapshot()?;
+
+        let fresh_dir = tempfile::tempdir()?;
+        let fresh_db = Database::open(&fresh_dir.path().join("panel.db"), fresh_dir.path())?;
+        fresh_db.restore_from_bytes(&snapshot_bytes)?;
+
+        assert_eq!(
+            std::fs::read_to_string(fresh_dir.path().join("certs/site.crt"))?,
+            "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fresh_dir.path().join("certs/site.key"))?,
+            "-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----\n"
         );
         Ok(())
     }

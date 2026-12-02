@@ -494,10 +494,16 @@
           🔔 {{ t('settings.tgNotifyTestBtn') }}
         </a-button>
         <a-button :loading="backingUpNow" @click="handleBackupNow">
-          💾 {{ t('settings.backupNowBtn') }}
+          {{ t('settings.backupNowBtn') }}
         </a-button>
+        <a-checkbox
+          v-model:checked="backupSendTg"
+          :disabled="!form.tg_bot_token || !form.tg_chat_id"
+        >
+          {{ t('settings.backupAlsoSendTg') }}
+        </a-checkbox>
         <a-button @click="downloadBackup">
-          ⬇ {{ t('settings.backupDb') }}
+          {{ t('settings.backupDb') }}
         </a-button>
         <a-button
           :loading="testingTg"
@@ -526,6 +532,7 @@
         size="small"
         :loading="loadingBackups"
         :pagination="false"
+        :scroll="{ x: 640 }"
       >
         <template #bodyCell="{ column, record }">
           <template v-if="column.key === 'filename'">
@@ -765,7 +772,7 @@ import { message, Modal } from 'ant-design-vue';
 import { useI18n } from 'vue-i18n';
 import QRCode from 'qrcode';
 import { api } from '../api';
-import { copyText } from '../utils';
+import { buildPanelRedirectUrl, copyText, formatBytes } from '../utils';
 
 const emit = defineEmits(['loggedOut', 'navigate']);
 const { t } = useI18n();
@@ -786,6 +793,7 @@ const upgradingShoes = ref(false);
 const backups = ref([]);
 const loadingBackups = ref(false);
 const backingUpNow = ref(false);
+const backupSendTg = ref(false);
 const testingTg = ref(false);
 const testingTgNotify = ref(false);
 const restoring = ref(false);
@@ -938,13 +946,6 @@ const backupColumns = computed(() => [
   { title: t('app.actions'), key: 'actions', width: 220 },
 ]);
 
-function formatBytes(n) {
-  if (!n) return '0 B';
-  if (n < 1024) return `${n} B`;
-  if (n < 1048576) return `${(n / 1024).toFixed(1)} KB`;
-  return `${(n / 1048576).toFixed(2)} MB`;
-}
-
 function formatTime(unixSec) {
   if (!unixSec) return '-';
   return new Date(unixSec * 1000).toLocaleString();
@@ -1038,13 +1039,7 @@ async function saveAllSettings() {
 }
 
 function redirectAfterRestart(info) {
-  const scheme = info?.target_scheme || window.location.protocol.replace(':', '');
-  const port = info?.target_port || window.location.port;
-  const bp = info?.target_base_path || window.__SHOES_BASE__ || '/';
-  const suffix = bp === '/' ? '/' : `${bp.replace(/\/+$/, '')}/`;
-  const host = window.location.hostname;
-  const hostFmt = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
-  const targetUrl = `${scheme}://${hostFmt}:${port}${suffix}`;
+  const targetUrl = buildPanelRedirectUrl(info);
   message.loading(t('settings.restartingPanel'), 4);
   setTimeout(() => {
     window.location.href = targetUrl;
@@ -1090,7 +1085,7 @@ async function handleUpgradeShoes() {
 async function handleBackupNow() {
   backingUpNow.value = true;
   try {
-    const res = await api.backupNow(false);
+    const res = await api.backupNow(Boolean(backupSendTg.value));
     const extra = res.telegram_sent > 0 ? ` (+ Telegram x${res.telegram_sent})` : '';
     message.success(`${res.backup.filename}${extra}`);
     await loadBackups();
@@ -1134,8 +1129,12 @@ async function handleTestTgNotify() {
 }
 
 async function copyTextAndToast(txt) {
-  await copyText(txt);
-  message.success(t('app.copied'));
+  try {
+    await copyText(txt);
+    message.success(t('app.copied'));
+  } catch (e) {
+    message.error(e.message || 'Copy failed');
+  }
 }
 
 async function handleStartTotpSetup() {
@@ -1161,7 +1160,10 @@ function cancelTotpSetup() {
 }
 
 async function handleEnableTotp() {
-  if (!totpSetupForm.current_password || !totpSetupForm.code.trim()) return;
+  if (!totpSetupForm.current_password || !totpSetupForm.code.trim()) {
+    message.warning(t('app.fillRequired'));
+    return;
+  }
   totpBusy.value = true;
   try {
     const res = await api.totpEnable({
@@ -1189,7 +1191,10 @@ function openTotpActionModal(mode) {
 }
 
 async function handleConfirmTotpAction() {
-  if (!totpActionForm.current_password || !totpActionForm.code.trim()) return;
+  if (!totpActionForm.current_password || !totpActionForm.code.trim()) {
+    message.warning(t('app.fillRequired'));
+    return;
+  }
   totpBusy.value = true;
   try {
     if (totpActionMode.value === 'disable') {

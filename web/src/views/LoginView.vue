@@ -10,11 +10,11 @@
           :value="locale"
           class="panel-language"
           style="min-width: 126px"
-          aria-label="Language"
+          :aria-label="t('app.language')"
           @change="(val) => setLocale(val)"
         >
           <a-select-option v-for="item in SUPPORTED_LOCALES" :key="item.code" :value="item.code">
-            🌐 {{ item.label }}
+            {{ item.label }}
           </a-select-option>
         </a-select>
       </a-space>
@@ -311,8 +311,15 @@ function resetTotpStep() {
 }
 
 async function onSubmit() {
-  if (loading.value || !username.value || !password.value) return;
-  if (totpStep.value && !totpCode.value.trim()) return;
+  if (loading.value) return;
+  if (!username.value.trim() || !password.value) {
+    message.warning(t('app.fillRequired'));
+    return;
+  }
+  if (totpStep.value && !totpCode.value.trim()) {
+    message.warning(t('app.totpPrompt'));
+    return;
+  }
   loading.value = true;
   try {
     const res = await api.login(

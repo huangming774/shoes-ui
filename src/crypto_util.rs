@@ -7,14 +7,15 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine as _,
 };
-use rand::RngCore;
+use rand::{rngs::OsRng, Rng, RngCore};
 use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, SanType};
 use std::net::IpAddr;
+use std::sync::OnceLock;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 pub fn hash_password(password: &str) -> Result<String> {
     let mut salt_bytes = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut salt_bytes);
+    OsRng.fill_bytes(&mut salt_bytes);
     let salt = SaltString::encode_b64(&salt_bytes).map_err(|e| anyhow!("salt error: {e}"))?;
     let hash = Argon2::default()
         .hash_password(password.as_bytes(), &salt)
@@ -32,17 +33,25 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
         .is_ok()
 }
 
+/// Runs a constant-cost dummy Argon2 verification to mitigate timing-based username enumeration.
+pub fn verify_password_dummy(password: &str) {
+    static DUMMY_HASH: OnceLock<String> = OnceLock::new();
+    let h = DUMMY_HASH.get_or_init(|| {
+        hash_password("shoes-panel-dummy-password-constant-time")
+            .unwrap_or_else(|_| "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string())
+    });
+    let _ = verify_password(password, h);
+}
+
 pub fn generate_uuid() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
 pub fn generate_random_alnum(len: usize) -> String {
     const CHARSET: &[u8] = b"abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    let mut bytes = vec![0u8; len];
-    rand::thread_rng().fill_bytes(&mut bytes);
-    bytes
-        .into_iter()
-        .map(|b| CHARSET[(b as usize) % CHARSET.len()] as char)
+    let mut rng = OsRng;
+    (0..len)
+        .map(|_| CHARSET[rng.gen_range(0..CHARSET.len())] as char)
         .collect()
 }
 
@@ -221,3 +230,27 @@ pub fn generate_self_signed_cert(domains: &[String]) -> Result<(String, String)>
 }
 
 use chrono::Datelike;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn password_hash_and_keypairs_roundtrip() {
+        let hash = hash_password("StrongPass!2026").unwrap();
+        assert!(verify_password("StrongPass!2026", &hash));
+        assert!(!verify_password("wrong", &hash));
+        verify_password_dummy("nonexistent");
+
+        let tok = generate_random_alnum(48);
+        assert_eq!(tok.len(), 48);
+        assert!(tok.chars().all(|c| c.is_ascii_alphanumeric()));
+
+        let (r_priv, r_pub) = generate_reality_keypair();
+        assert_eq!(derive_reality_public_key(&r_priv).unwrap(), r_pub);
+
+        let (wg_priv, wg_pub, wg_psk) = generate_wireguard_keypair();
+        assert_eq!(derive_wireguard_public_key(&wg_priv).unwrap(), wg_pub);
+        assert!(!wg_psk.is_empty());
+    }
+}

@@ -1,40 +1,51 @@
+import { ref } from 'vue';
 import { createI18n } from 'vue-i18n';
-import zhCN from 'ant-design-vue/es/locale/zh_CN';
-import zhTW from 'ant-design-vue/es/locale/zh_TW';
 import enUS from 'ant-design-vue/es/locale/en_US';
-import ruRU from 'ant-design-vue/es/locale/ru_RU';
-import faIR from 'ant-design-vue/es/locale/fa_IR';
-import jaJP from 'ant-design-vue/es/locale/ja_JP';
-import koKR from 'ant-design-vue/es/locale/ko_KR';
-import viVN from 'ant-design-vue/es/locale/vi_VN';
-import trTR from 'ant-design-vue/es/locale/tr_TR';
-import esES from 'ant-design-vue/es/locale/es_ES';
-
-import zh from './zh';
-import zhTwMsg from './zh-TW';
 import en from './en';
-import ru from './ru';
-import fa from './fa';
-import ja from './ja';
-import ko from './ko';
-import vi from './vi';
-import tr from './tr';
-import es from './es';
 
 export const SUPPORTED_LOCALES = [
-  { code: 'zh', label: '简体中文', short: '简中', antd: zhCN, dir: 'ltr' },
-  { code: 'zh-TW', label: '繁體中文', short: '繁中', antd: zhTW, dir: 'ltr' },
-  { code: 'en', label: 'English', short: 'EN', antd: enUS, dir: 'ltr' },
-  { code: 'ru', label: 'Русский', short: 'RU', antd: ruRU, dir: 'ltr' },
-  { code: 'fa', label: 'فارسی', short: 'FA', antd: faIR, dir: 'rtl' },
-  { code: 'ja', label: '日本語', short: 'JA', antd: jaJP, dir: 'ltr' },
-  { code: 'ko', label: '한국어', short: 'KO', antd: koKR, dir: 'ltr' },
-  { code: 'vi', label: 'Tiếng Việt', short: 'VI', antd: viVN, dir: 'ltr' },
-  { code: 'tr', label: 'Türkçe', short: 'TR', antd: trTR, dir: 'ltr' },
-  { code: 'es', label: 'Español', short: 'ES', antd: esES, dir: 'ltr' },
+  { code: 'zh', htmlLang: 'zh-CN', label: '简体中文', short: '简中', dir: 'ltr' },
+  { code: 'zh-TW', htmlLang: 'zh-TW', label: '繁體中文', short: '繁中', dir: 'ltr' },
+  { code: 'en', htmlLang: 'en', label: 'English', short: 'EN', dir: 'ltr' },
+  { code: 'ru', htmlLang: 'ru', label: 'Русский', short: 'RU', dir: 'ltr' },
+  { code: 'fa', htmlLang: 'fa', label: 'فارسی', short: 'FA', dir: 'rtl' },
+  { code: 'ja', htmlLang: 'ja', label: '日本語', short: 'JA', dir: 'ltr' },
+  { code: 'ko', htmlLang: 'ko', label: '한국어', short: 'KO', dir: 'ltr' },
+  { code: 'vi', htmlLang: 'vi', label: 'Tiếng Việt', short: 'VI', dir: 'ltr' },
+  { code: 'tr', htmlLang: 'tr', label: 'Türkçe', short: 'TR', dir: 'ltr' },
+  { code: 'es', htmlLang: 'es', label: 'Español', short: 'ES', dir: 'ltr' },
 ];
 
 const LOCALE_MAP = Object.fromEntries(SUPPORTED_LOCALES.map((item) => [item.code, item]));
+
+const MESSAGE_LOADERS = {
+  zh: () => import('./zh'),
+  'zh-TW': () => import('./zh-TW'),
+  en: async () => ({ default: en }),
+  ru: () => import('./ru'),
+  fa: () => import('./fa'),
+  ja: () => import('./ja'),
+  ko: () => import('./ko'),
+  vi: () => import('./vi'),
+  tr: () => import('./tr'),
+  es: () => import('./es'),
+};
+
+const ANTD_LOCALE_LOADERS = {
+  zh: () => import('ant-design-vue/es/locale/zh_CN'),
+  'zh-TW': () => import('ant-design-vue/es/locale/zh_TW'),
+  en: async () => ({ default: enUS }),
+  ru: () => import('ant-design-vue/es/locale/ru_RU'),
+  fa: () => import('ant-design-vue/es/locale/fa_IR'),
+  ja: () => import('ant-design-vue/es/locale/ja_JP'),
+  ko: () => import('ant-design-vue/es/locale/ko_KR'),
+  vi: () => import('ant-design-vue/es/locale/vi_VN'),
+  tr: () => import('ant-design-vue/es/locale/tr_TR'),
+  es: () => import('ant-design-vue/es/locale/es_ES'),
+};
+
+const loadedAntdLocales = { en: enUS };
+export const currentAntdLocale = ref(enUS);
 
 function detectInitialLocale() {
   const saved = typeof localStorage !== 'undefined' ? localStorage.getItem('shoes_panel_lang') : null;
@@ -56,10 +67,10 @@ function detectInitialLocale() {
   return 'zh';
 }
 
-function applyDocumentLocale(code) {
+export function applyDocumentLocale(code) {
   if (typeof document === 'undefined') return;
   const meta = LOCALE_MAP[code] || LOCALE_MAP.en;
-  document.documentElement.lang = meta.code;
+  document.documentElement.lang = meta.htmlLang;
   document.documentElement.dir = meta.dir;
 }
 
@@ -68,30 +79,38 @@ applyDocumentLocale(initialLocale);
 
 export const i18n = createI18n({
   legacy: false,
-  locale: initialLocale,
+  locale: 'en',
   fallbackLocale: 'en',
-  messages: {
-    zh,
-    'zh-TW': zhTwMsg,
-    en,
-    ru,
-    fa,
-    ja,
-    ko,
-    vi,
-    tr,
-    es,
-  },
+  messages: { en },
 });
+
+async function ensureLocaleLoaded(code) {
+  const meta = LOCALE_MAP[code] || LOCALE_MAP.en;
+  const c = meta.code;
+  if (!i18n.global.availableLocales.includes(c) && MESSAGE_LOADERS[c]) {
+    const mod = await MESSAGE_LOADERS[c]();
+    i18n.global.setLocaleMessage(c, mod.default || mod);
+  }
+  if (!loadedAntdLocales[c] && ANTD_LOCALE_LOADERS[c]) {
+    const mod = await ANTD_LOCALE_LOADERS[c]();
+    loadedAntdLocales[c] = mod.default || mod;
+  }
+  return meta;
+}
+
+export async function initI18n() {
+  await setLocale(initialLocale, false);
+}
 
 export function getLocaleMeta(code) {
   return LOCALE_MAP[code] || LOCALE_MAP.en;
 }
 
-export function setLocale(lang) {
-  const meta = LOCALE_MAP[lang] || LOCALE_MAP.en;
+export async function setLocale(lang, persist = true) {
+  const meta = await ensureLocaleLoaded(lang);
   i18n.global.locale.value = meta.code;
-  if (typeof localStorage !== 'undefined') {
+  currentAntdLocale.value = loadedAntdLocales[meta.code] || enUS;
+  if (persist && typeof localStorage !== 'undefined') {
     localStorage.setItem('shoes_panel_lang', meta.code);
   }
   applyDocumentLocale(meta.code);

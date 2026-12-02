@@ -193,6 +193,7 @@ impl ClusterManager {
         let http_verified = Client::builder()
             .timeout(Duration::from_secs(REMOTE_FETCH_TIMEOUT_SECS))
             .connect_timeout(Duration::from_secs(4))
+            .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .user_agent(format!("shoes-panel/{}", env!("CARGO_PKG_VERSION")))
             .build()
@@ -200,6 +201,7 @@ impl ClusterManager {
         let http_insecure = Client::builder()
             .timeout(Duration::from_secs(REMOTE_FETCH_TIMEOUT_SECS))
             .connect_timeout(Duration::from_secs(4))
+            .redirect(reqwest::redirect::Policy::none())
             .danger_accept_invalid_certs(true)
             .no_proxy()
             .user_agent(format!("shoes-panel/{}", env!("CARGO_PKG_VERSION")))
@@ -219,6 +221,10 @@ impl ClusterManager {
 
     pub fn set_telegram(&self, tg: Arc<crate::telegram::TelegramService>) {
         *self.telegram.write() = Some(tg);
+    }
+
+    pub fn clear_snapshots(&self) {
+        self.snapshots.write().clear();
     }
 
     fn client_for(&self, allow_insecure: bool) -> &Client {
@@ -538,5 +544,70 @@ pub fn effective_node_prefix(node: &ClusterNodeRecord) -> String {
         format!("{flag} {}", node.name.trim())
     } else {
         node.name.trim().to_string()
+    }
+}
+
+/// Strips server-only private cryptographic material from an inbound before exposing it
+/// over the read-only `/api/cluster/export` federation endpoint. Client-facing public keys
+/// and shareable credentials required for aggregated subscription generation are preserved.
+pub fn redact_inbound_for_cluster_export(ib: &mut Inbound) {
+    ib.stream_settings.reality.private_key.clear();
+    ib.stream_settings.reality.mldsa65_seed.clear();
+    ib.protocol_settings.wg_server_private_key.clear();
+    ib.protocol_settings.vless_decryption.clear();
+    ib.stream_settings.tls.client_ca_certs.clear();
+    ib.stream_settings.shadowtls.client_ca_certs.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cluster_export_redacts_server_private_keys_only() {
+        let mut ib = Inbound {
+            id: 1,
+            tag: "in-1".into(),
+            remark: "Node".into(),
+            enable: true,
+            listen: "0.0.0.0".into(),
+            port: 443,
+            protocol: "vless".into(),
+            protocol_settings: Default::default(),
+            stream_settings: Default::default(),
+            up_bytes: 0,
+            down_bytes: 0,
+            total_quota_bytes: 0,
+            expiry_time: 0,
+            auto_reset_day: 0,
+            last_reset_month: String::new(),
+            created_at: 0,
+            updated_at: 0,
+            clients: Vec::new(),
+        };
+        ib.stream_settings.reality.private_key = "SECRET_PRIV_KEY".into();
+        ib.stream_settings.reality.public_key = "PUBLIC_KEY".into();
+        ib.stream_settings.reality.mldsa65_seed = "SECRET_MLDSA_SEED".into();
+        ib.stream_settings.reality.mldsa65_verify = "PUBLIC_MLDSA_VERIFY".into();
+        ib.protocol_settings.wg_server_private_key = "WG_SERVER_PRIV".into();
+        ib.protocol_settings.wg_server_public_key = "WG_SERVER_PUB".into();
+        ib.protocol_settings.vless_decryption = "SECRET_VLESS_DEC".into();
+        ib.protocol_settings.vless_encryption = "PUBLIC_VLESS_ENC".into();
+        ib.stream_settings.tls.client_ca_certs = vec!["CA_PEM".into()];
+        ib.stream_settings.shadowtls.client_ca_certs = vec!["STLS_CA_PEM".into()];
+
+        redact_inbound_for_cluster_export(&mut ib);
+
+        assert!(ib.stream_settings.reality.private_key.is_empty());
+        assert!(ib.stream_settings.reality.mldsa65_seed.is_empty());
+        assert!(ib.protocol_settings.wg_server_private_key.is_empty());
+        assert!(ib.protocol_settings.vless_decryption.is_empty());
+        assert!(ib.stream_settings.tls.client_ca_certs.is_empty());
+        assert!(ib.stream_settings.shadowtls.client_ca_certs.is_empty());
+        // Public fields needed for client subscriptions remain intact
+        assert_eq!(ib.stream_settings.reality.public_key, "PUBLIC_KEY");
+        assert_eq!(ib.stream_settings.reality.mldsa65_verify, "PUBLIC_MLDSA_VERIFY");
+        assert_eq!(ib.protocol_settings.wg_server_public_key, "WG_SERVER_PUB");
+        assert_eq!(ib.protocol_settings.vless_encryption, "PUBLIC_VLESS_ENC");
     }
 }

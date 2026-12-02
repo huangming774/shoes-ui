@@ -200,10 +200,26 @@ install_panel_binary() {
     echo -e "${CYAN}>>> 安装本地编译版 ./target/release/shoes-panel...${NC}"
     install -m 0755 "./target/release/shoes-panel" "$PANEL_BIN"
   else
-    local dl_url="https://github.com/${PANEL_REPO}/releases/latest/download/shoes-panel-${target}.tar.gz"
+    local asset="shoes-panel-${target}.tar.gz"
+    local dl_url="https://github.com/${PANEL_REPO}/releases/latest/download/${asset}"
+    local sums_url="https://github.com/${PANEL_REPO}/releases/latest/download/SHA256SUMS.txt"
     echo -e "${CYAN}>>> 正在从 GitHub Releases 下载 shoes-panel (${target})...${NC}"
-    if [[ -n "$PANEL_REPO" ]] && curl -fL --connect-timeout 10 --max-time 180 "$dl_url" -o "${tmp_dl}/panel.tar.gz"; then
-      tar -xzf "${tmp_dl}/panel.tar.gz" -C "${tmp_dl}"
+    if [[ -n "$PANEL_REPO" ]] && curl -fL --connect-timeout 10 --max-time 180 "$dl_url" -o "${tmp_dl}/${asset}"; then
+      if command -v sha256sum >/dev/null 2>&1 && curl -fsSL --connect-timeout 10 --max-time 30 "$sums_url" -o "${tmp_dl}/SHA256SUMS.txt"; then
+        local expected_sum
+        expected_sum="$(awk -v a="$asset" '$2==a || $2=="*"a {print $1; exit}' "${tmp_dl}/SHA256SUMS.txt")"
+        if [[ -z "$expected_sum" ]]; then
+          rm -rf "${tmp_dl}"
+          echo -e "${RED}Error: SHA256SUMS.txt 中未找到 ${asset} 的校验条目${NC}"
+          exit 1
+        fi
+        if ! printf '%s  %s\n' "$expected_sum" "${tmp_dl}/${asset}" | sha256sum -c --status -; then
+          rm -rf "${tmp_dl}"
+          echo -e "${RED}Error: ${asset} SHA-256 校验失败，已中止安装${NC}"
+          exit 1
+        fi
+      fi
+      tar -xzf "${tmp_dl}/${asset}" -C "${tmp_dl}"
       local bin_found
       bin_found="$(find "${tmp_dl}" -type f -name 'shoes-panel' -print -quit)"
       if [[ -z "$bin_found" ]]; then
@@ -238,17 +254,23 @@ render_management_cli() {
 
 open_fw() {
   local p="$1"
+  local proto="${2:-tcp}"
   [[ -z "$p" ]] && return 0
   if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -qi "Status: active"; then
-    ufw allow "${p}/tcp" >/dev/null 2>&1 || true
+    ufw allow "${p}/${proto}" >/dev/null 2>&1 || true
   fi
   if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
-    firewall-cmd --permanent --add-port="${p}/tcp" >/dev/null 2>&1 || true
+    firewall-cmd --permanent --add-port="${p}/${proto}" >/dev/null 2>&1 || true
     firewall-cmd --reload >/dev/null 2>&1 || true
   fi
   if command -v iptables >/dev/null 2>&1 && iptables -S INPUT 2>/dev/null | grep -Eq '^-A INPUT .* -j (REJECT|DROP)'; then
-    if ! iptables -C INPUT -p tcp --dport "${p}" -j ACCEPT >/dev/null 2>&1; then
-      iptables -I INPUT 1 -p tcp --dport "${p}" -j ACCEPT >/dev/null 2>&1 || true
+    if ! iptables -C INPUT -p "${proto}" --dport "${p}" -j ACCEPT >/dev/null 2>&1; then
+      iptables -I INPUT 1 -p "${proto}" --dport "${p}" -j ACCEPT >/dev/null 2>&1 || true
+    fi
+  fi
+  if command -v ip6tables >/dev/null 2>&1 && ip6tables -S INPUT 2>/dev/null | grep -Eq '^-A INPUT .* -j (REJECT|DROP)'; then
+    if ! ip6tables -C INPUT -p "${proto}" --dport "${p}" -j ACCEPT >/dev/null 2>&1; then
+      ip6tables -I INPUT 1 -p "${proto}" --dport "${p}" -j ACCEPT >/dev/null 2>&1 || true
     fi
   fi
 }
@@ -812,7 +834,7 @@ update_components() (
     mv -fT -- "${stages[i]}" "$dest"
     committed+=("$i")
     if [[ "$dest" != /usr/local/bin/s-ui ]]; then restart_needed=1; fi
-    if command -v restorecon >/dev/null; then restorecon "$dest"; fi
+    if command -v restorecon >/dev/null; then restorecon "$dest" >/dev/null 2>&1 || true; fi
   done
   if ((was_active && restart_needed)); then
     systemctl restart shoes-panel
@@ -838,7 +860,7 @@ uninstall_panel_cli() {
   read -rp '输入 PURGE 确认，其他输入取消: ' answer
   [[ "$answer" == PURGE ]] || { echo "已取消"; return 0; }
   if [[ -f "$SERVICE_FILE" ]]; then
-    systemctl disable --now shoes-panel
+    systemctl disable --now shoes-panel >/dev/null 2>&1 || true
     rm -f -- "$SERVICE_FILE"
   fi
   systemctl daemon-reload
@@ -883,8 +905,9 @@ if [[ "${1:-}" == "tcp" || "${1:-}" == "bbr" ]]; then
 else
   read -rp "请选择 [0-19]: " choice
 fi
-if [[ "$choice" =~ ^(11|12|14|15|16|17|19)$ ]]; then
+if [[ "$choice" =~ ^(1|2|3|6|7|8|10|11|12|13|14|15|16|17|18|19)$ ]]; then
   (( EUID == 0 )) || { echo "请使用 sudo s-ui" >&2; exit 1; }
+  mkdir -p /run/lock
   exec 9>/run/lock/s-ui-maintenance.lock
   flock -n 9 || { echo "另一个维护操作正在运行" >&2; exit 1; }
 fi
@@ -981,8 +1004,13 @@ case "$choice" in
         read -rp "请输入要还原的 .db 完整路径: " rf
         if [[ -n "$rf" ]]; then
           systemctl stop shoes-panel >/dev/null 2>&1 || true
-          "$PANEL_BIN" restore "$rf" --data-dir "$DATA_DIR"
-          systemctl start shoes-panel
+          rc=0
+          "$PANEL_BIN" restore "$rf" --data-dir "$DATA_DIR" || rc=$?
+          systemctl start shoes-panel || true
+          if (( rc != 0 )); then
+            echo -e "${RED}还原失败（退出码 ${rc}），已尝试重新启动原有面板服务。${NC}" >&2
+            exit "$rc"
+          fi
         fi
         ;;
       *) exit 0 ;;
@@ -1076,6 +1104,8 @@ setup_systemd() {
 Description=Shoes Panel - Multi-Protocol Proxy Management Panel for cfal/shoes
 After=network.target network-online.target postgresql.service
 Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -1087,6 +1117,12 @@ ExecStart=${PANEL_BIN} serve --data-dir ${DATA_DIR}
 Restart=on-failure
 RestartSec=2s
 LimitNOFILE=1048576
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
 
 [Install]
 WantedBy=multi-user.target

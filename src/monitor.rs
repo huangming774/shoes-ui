@@ -224,8 +224,8 @@ impl RuntimeMonitor {
             let mut disks = Disks::new_with_refreshed_list();
             let mut networks = Networks::new_with_refreshed_list();
 
-            let mut prev_net_rx: u64 = networks.iter().map(|(_, n)| n.total_received()).sum();
-            let mut prev_net_tx: u64 = networks.iter().map(|(_, n)| n.total_transmitted()).sum();
+            let mut prev_net_rx: u64 = networks.values().map(|n| n.total_received()).sum();
+            let mut prev_net_tx: u64 = networks.values().map(|n| n.total_transmitted()).sum();
 
             let mut last_conn_bytes: HashMap<String, (u64, u64)> = HashMap::new();
             let mut prev_proxy_totals: Option<(u64, u64, Instant, Option<u32>)> = None;
@@ -267,8 +267,8 @@ impl RuntimeMonitor {
                 }
                 let disk_used = disk_total.saturating_sub(disk_avail);
 
-                let cur_rx: u64 = networks.iter().map(|(_, n)| n.total_received()).sum();
-                let cur_tx: u64 = networks.iter().map(|(_, n)| n.total_transmitted()).sum();
+                let cur_rx: u64 = networks.values().map(|n| n.total_received()).sum();
+                let cur_tx: u64 = networks.values().map(|n| n.total_transmitted()).sum();
                 let now = Instant::now();
                 let seconds = now.duration_since(net_sample_at).as_secs_f64().max(0.001);
                 net_sample_at = now;
@@ -362,26 +362,34 @@ impl RuntimeMonitor {
                 // does not reset the controller's counters or change connection UUIDs.
 
                 // 3. Enforce expiry and traffic quotas every 3 seconds
-                let quota_check = if tick_count % 3 == 0 {
+                let quota_check = if tick_count.is_multiple_of(3) {
                     mon.proc_mgr.operation.try_lock().ok()
                 } else {
                     None
                 };
                 if let Some(operation) = quota_check {
-                    let disabled_tags = match mon.db.enforce_quotas_and_expiry() {
-                        Ok(tags) => tags,
+                    let outcome = match mon.db.enforce_quotas_detailed() {
+                        Ok(o) => o,
                         Err(err) => {
                             tracing::warn!("Failed to check inbound quotas: {err:#}");
-                            Vec::new()
+                            crate::db::QuotaEnforcementOutcome::default()
                         }
                     };
-                    if !disabled_tags.is_empty() {
+                    if !outcome.reenabled_tags.is_empty() {
                         quota_reload_pending = true;
                         mon.proc_mgr.push_panel_log(format!(
-                            "Auto-disabled expired/over-quota inbounds: {}", disabled_tags.join(", ")
+                            "Auto-reenabled inbounds after monthly traffic reset: {}",
+                            outcome.reenabled_tags.join(", ")
+                        ));
+                    }
+                    if !outcome.disabled_tags.is_empty() {
+                        quota_reload_pending = true;
+                        mon.proc_mgr.push_panel_log(format!(
+                            "Auto-disabled expired/over-quota inbounds or clients: {}",
+                            outcome.disabled_tags.join(", ")
                         ));
                         if let Some(tg) = mon.telegram.get() {
-                            tg.notify_inbounds_auto_disabled(disabled_tags.clone());
+                            tg.notify_inbounds_auto_disabled(outcome.disabled_tags.clone());
                         }
                     }
                     if quota_reload_pending {
@@ -391,7 +399,7 @@ impl RuntimeMonitor {
                         }
                     }
                     drop(operation);
-                    for tag in &disabled_tags {
+                    for tag in &outcome.disabled_tags {
                         if let Some(conn_ids) = active_ids_by_tag.get(tag) {
                             for cid in conn_ids {
                                 let _ = mon.close_connection(Some(cid)).await;

@@ -2,22 +2,22 @@
   <a-modal
     :open="open"
     :title="isEdit ? t('inbounds.modalEditTitle') : t('inbounds.modalAddTitle')"
-    width="820px"
+    width="min(840px, calc(100vw - 24px))"
     :confirm-loading="saving"
     :ok-text="t('app.save')"
     :cancel-text="t('app.cancel')"
     @ok="handleSave"
     @cancel="emit('update:open', false)"
   >
-    <a-form layout="vertical" style="max-height: 72vh; overflow-y: auto; padding-right: 8px">
+    <a-form layout="vertical" style="max-height: 72vh; overflow-y: auto; padding-inline-end: 8px">
       <!-- Basic Row -->
       <a-row :gutter="12">
-        <a-col :span="10">
+        <a-col :xs="24" :sm="10">
           <a-form-item :label="t('app.remark')" required>
             <a-input v-model:value="form.remark" placeholder="e.g. HK-VLESS-Reality" />
           </a-form-item>
         </a-col>
-        <a-col :span="6">
+        <a-col :xs="24" :sm="6">
           <a-form-item :label="t('inbounds.protocol')" required>
             <a-select v-model:value="form.protocol" @change="onProtocolChange">
               <a-select-option value="vless">VLESS</a-select-option>
@@ -32,17 +32,17 @@
               <a-select-option value="socks">SOCKS5</a-select-option>
               <a-select-option value="http">HTTP / HTTPS</a-select-option>
               <a-select-option value="mixed">Mixed (HTTP+SOCKS5)</a-select-option>
-              <a-select-option value="portforward">PortForward (TCP 转发)</a-select-option>
-              <a-select-option value="wireguard">WireGuard (VPN 服务端 · Multi-Peer)</a-select-option>
+              <a-select-option value="portforward">PortForward (TCP)</a-select-option>
+              <a-select-option value="wireguard">WireGuard (VPN · Multi-Peer)</a-select-option>
             </a-select>
           </a-form-item>
         </a-col>
-        <a-col :span="4">
+        <a-col :xs="14" :sm="4">
           <a-form-item :label="t('inbounds.port')" required>
             <a-input-number v-model:value="form.port" :min="1" :max="65535" style="width: 100%" />
           </a-form-item>
         </a-col>
-        <a-col :span="4">
+        <a-col :xs="10" :sm="4">
           <a-form-item :label="t('app.enable')">
             <a-switch v-model:checked="form.enable" />
           </a-form-item>
@@ -363,19 +363,24 @@
       <div v-if="form.stream_settings.network === 'ws'" class="sub-box">
         <div class="sub-box-title">{{ t('inbounds.wsSettings') }}</div>
         <a-row :gutter="12">
-          <a-col :span="10">
+          <a-col :xs="24" :sm="8">
             <a-form-item :label="t('inbounds.wsPath')">
               <a-input v-model:value="form.stream_settings.ws.path" placeholder="/ws" />
             </a-form-item>
           </a-col>
-          <a-col :span="8">
+          <a-col :xs="24" :sm="8">
             <a-form-item :label="t('inbounds.wsHost')">
               <a-input v-model:value="form.stream_settings.ws.host" placeholder="cdn.example.com" />
             </a-form-item>
           </a-col>
-          <a-col :span="6">
+          <a-col :xs="12" :sm="4">
             <a-form-item :label="t('inbounds.wsEarlyData')">
               <a-input-number v-model:value="form.stream_settings.ws.max_early_data" :min="0" :max="2048" style="width: 100%" />
+            </a-form-item>
+          </a-col>
+          <a-col :xs="12" :sm="4">
+            <a-form-item :label="t('inbounds.wsEarlyDataHeader')">
+              <a-input v-model:value="form.stream_settings.ws.early_data_header_name" placeholder="Sec-WebSocket-Protocol" />
             </a-form-item>
           </a-col>
         </a-row>
@@ -458,12 +463,26 @@
         </a-row>
 
         <a-row :gutter="12">
-          <a-col :span="10">
+          <a-col :xs="24" :sm="8">
             <a-form-item :label="t('inbounds.alpn')">
               <a-input v-model:value="alpnStr" placeholder="h2,http/1.1" />
             </a-form-item>
           </a-col>
-          <a-col :span="14" style="display: flex; align-items: center; gap: 16px; flex-wrap: wrap; padding-top: 12px">
+          <a-col :xs="24" :sm="6">
+            <a-form-item :label="t('inbounds.utlsFingerprint')">
+              <a-select v-model:value="form.stream_settings.tls.fingerprint" allow-clear placeholder="chrome">
+                <a-select-option value="chrome">chrome</a-select-option>
+                <a-select-option value="firefox">firefox</a-select-option>
+                <a-select-option value="safari">safari</a-select-option>
+                <a-select-option value="ios">ios</a-select-option>
+                <a-select-option value="android">android</a-select-option>
+                <a-select-option value="edge">edge</a-select-option>
+                <a-select-option value="random">random</a-select-option>
+                <a-select-option value="randomized">randomized</a-select-option>
+              </a-select>
+            </a-form-item>
+          </a-col>
+          <a-col :xs="24" :sm="10" style="display: flex; align-items: center; gap: 14px; flex-wrap: wrap; padding-top: 12px">
             <a-checkbox v-if="!isQuicOuter" v-model:checked="form.stream_settings.tls.allow_any_sni">
               {{ t('inbounds.allowAnySni') }}
             </a-checkbox>
@@ -567,12 +586,26 @@
         </a-row>
 
         <a-row :gutter="12">
-          <a-col :span="14">
+          <a-col :xs="24" :sm="10">
             <a-form-item :label="t('inbounds.realityShortIds')">
               <a-input v-model:value="shortIdsStr" placeholder="0123456789abcdef" />
             </a-form-item>
           </a-col>
-          <a-col :span="10" style="display: flex; align-items: center; padding-top: 12px">
+          <a-col :xs="12" :sm="6">
+            <a-form-item :label="t('inbounds.utlsFingerprint')">
+              <a-select v-model:value="form.stream_settings.reality.fingerprint" placeholder="chrome">
+                <a-select-option value="chrome">chrome</a-select-option>
+                <a-select-option value="firefox">firefox</a-select-option>
+                <a-select-option value="safari">safari</a-select-option>
+                <a-select-option value="ios">ios</a-select-option>
+                <a-select-option value="android">android</a-select-option>
+                <a-select-option value="edge">edge</a-select-option>
+                <a-select-option value="random">random</a-select-option>
+                <a-select-option value="randomized">randomized</a-select-option>
+              </a-select>
+            </a-form-item>
+          </a-col>
+          <a-col :xs="12" :sm="8" style="display: flex; align-items: center; padding-top: 12px">
             <a-checkbox
               v-if="form.protocol === 'vless' && form.stream_settings.network === 'tcp' && !hasVlessNativeEnc"
               v-model:checked="form.stream_settings.reality.vision"
@@ -646,6 +679,22 @@
             </a-col>
           </template>
         </a-row>
+        <a-collapse ghost style="margin-bottom: 8px">
+          <a-collapse-panel key="stls-mtls" :header="t('inbounds.mtlsTitle')">
+            <a-row :gutter="12">
+              <a-col :xs="24" :sm="12">
+                <a-form-item :label="t('inbounds.mtlsCaCerts')">
+                  <a-textarea v-model:value="stlsMtlsCaStr" :rows="2" style="font-family: monospace; font-size: 12px" placeholder="/etc/shoes/ca.crt" />
+                </a-form-item>
+              </a-col>
+              <a-col :xs="24" :sm="12">
+                <a-form-item :label="t('inbounds.mtlsFingerprints')">
+                  <a-textarea v-model:value="stlsMtlsFpStr" :rows="2" style="font-family: monospace; font-size: 12px" placeholder="AA:BB:CC:..." />
+                </a-form-item>
+              </a-col>
+            </a-row>
+          </a-collapse-panel>
+        </a-collapse>
       </div>
 
       <!-- Sudoku TCP FinalMask Obfuscation -->
@@ -680,14 +729,19 @@
             </a-col>
           </a-row>
           <a-row :gutter="12">
-            <a-col :span="12">
+            <a-col :xs="12" :sm="8">
               <a-form-item :label="t('inbounds.sudokuPaddingMin')">
                 <a-input-number v-model:value="form.stream_settings.sudoku.padding_min" :min="0" :max="100" style="width: 100%" />
               </a-form-item>
             </a-col>
-            <a-col :span="12">
+            <a-col :xs="12" :sm="8">
               <a-form-item :label="t('inbounds.sudokuPaddingMax')">
                 <a-input-number v-model:value="form.stream_settings.sudoku.padding_max" :min="0" :max="100" style="width: 100%" />
+              </a-form-item>
+            </a-col>
+            <a-col :xs="24" :sm="8">
+              <a-form-item :label="t('inbounds.sudokuCustomTables')">
+                <a-input v-model:value="sudokuCustomTablesStr" placeholder="xpxvvpvv, vpxpvpxv" />
               </a-form-item>
             </a-col>
           </a-row>
@@ -1082,6 +1136,9 @@ const wgServerAddrsStr = ref('10.77.0.1/32, fd77::1/128');
 const wgServerHighThroughput = ref(false);
 const mtlsCaStr = ref('');
 const mtlsFpStr = ref('');
+const stlsMtlsCaStr = ref('');
+const stlsMtlsFpStr = ref('');
+const sudokuCustomTablesStr = ref('');
 const mtlsGenLoading = ref(false);
 const mtlsResultOpen = ref(false);
 const mtlsResult = reactive({ cert_pem: '', key_pem: '', fingerprint: '' });
@@ -1252,6 +1309,9 @@ watch(
       );
       mtlsCaStr.value = (form.stream_settings.tls.client_ca_certs || []).join('\n');
       mtlsFpStr.value = (form.stream_settings.tls.client_fingerprints || []).join('\n');
+      stlsMtlsCaStr.value = (form.stream_settings.shadowtls.client_ca_certs || []).join('\n');
+      stlsMtlsFpStr.value = (form.stream_settings.shadowtls.client_fingerprints || []).join('\n');
+      sudokuCustomTablesStr.value = (form.stream_settings.sudoku.custom_tables || []).join(', ');
     } else {
       Object.assign(form, blankInbound());
       quotaGb.value = 0;
@@ -1263,6 +1323,9 @@ watch(
       wgServerHighThroughput.value = false;
       mtlsCaStr.value = '';
       mtlsFpStr.value = '';
+      stlsMtlsCaStr.value = '';
+      stlsMtlsFpStr.value = '';
+      sudokuCustomTablesStr.value = '';
       if (props.certs?.length > 0) {
         form.stream_settings.tls.certificate_source = props.certs[0].name;
         onCertSourceChange(props.certs[0].name);
@@ -1613,6 +1676,18 @@ async function handleSave() {
       .split(/[\n,;]+/)
       .map((s) => s.trim())
       .filter(Boolean);
+    payload.stream_settings.shadowtls.client_ca_certs = stlsMtlsCaStr.value
+      .split(/[\n,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    payload.stream_settings.shadowtls.client_fingerprints = stlsMtlsFpStr.value
+      .split(/[\n,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    payload.stream_settings.sudoku.custom_tables = sudokuCustomTablesStr.value
+      .split(/[\n,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
     payload.stream_settings.reality.short_ids = shortIdsStr.value
       .split(',')
       .map((s) => s.trim());
@@ -1657,14 +1732,14 @@ async function handleSave() {
 <style scoped>
 .sub-box {
   padding: 12px 14px 2px;
-  margin-bottom: 12px;
-  border-radius: 8px;
-  border: 1px solid rgba(127, 127, 127, 0.22);
-  background: rgba(127, 127, 127, 0.05);
+  margin-block-end: 12px;
+  border-radius: var(--panel-control-radius);
+  border: 1px solid var(--panel-line);
+  background: var(--panel-inset);
 }
 .sub-box-title {
   font-weight: 600;
-  margin-bottom: 10px;
-  font-size: 13px;
+  margin-block-end: 10px;
+  font-size: 0.8125rem;
 }
 </style>

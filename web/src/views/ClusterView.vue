@@ -992,14 +992,22 @@ async function handleDeleteNode(id) {
   }
 }
 
+function onVisibilityChange() {
+  if (!document.hidden) loadOverview(true);
+}
+
 let pollTimer = null;
 onMounted(() => {
   loadOverview(false);
-  pollTimer = setInterval(() => loadOverview(true), 10000);
+  document.addEventListener('visibilitychange', onVisibilityChange);
+  pollTimer = setInterval(() => {
+    if (!document.hidden) loadOverview(true);
+  }, 10000);
 });
 
 onUnmounted(() => {
   if (pollTimer) clearInterval(pollTimer);
+  document.removeEventListener('visibilitychange', onVisibilityChange);
 });
 </script>
 
@@ -1009,27 +1017,29 @@ onUnmounted(() => {
 }
 
 .cluster-kpi-label {
-  font-size: 12px;
-  opacity: 0.72;
-  margin-bottom: 6px;
+  font-size: 0.8125rem;
+  color: var(--panel-muted);
+  margin-block-end: 6px;
 }
 
 .cluster-kpi-value {
-  font-size: 22px;
-  font-weight: 600;
+  font-size: 1.375rem;
+  font-weight: 650;
   line-height: 1.25;
-  margin-bottom: 6px;
+  margin-block-end: 6px;
+  font-variant-numeric: tabular-nums;
 }
 
 .cluster-kpi-speed {
-  font-size: 16px;
+  font-size: 1rem;
   display: flex;
   gap: 10px;
   flex-wrap: wrap;
+  font-variant-numeric: tabular-nums;
 }
 
 .cluster-kpi-accent {
-  color: var(--ant-color-primary, #1677ff);
+  color: var(--panel-accent);
 }
 
 .cluster-kpi-muted {

@@ -18,10 +18,13 @@ use crate::acme_util::{
     issue_shortlived_ip_cert, reload_panel_https_if_matching, renew_ip_certificate_record,
     sanitize_cert_filename, validate_cert_key_pair, write_cert_and_key_atomic, CertRuntimeStatus,
 };
-use crate::auth::{extract_cluster_token_from_headers, extract_token_from_headers, SESSION_COOKIE_NAME};
+use crate::auth::{
+    extract_cluster_token_from_headers, extract_token_from_headers, has_bearer_token,
+    SESSION_COOKIE_NAME,
+};
 use crate::cluster::{
-    effective_node_prefix, ClusterExportPayload, ClusterShoesSummary, ClusterSystemSummary,
-    RemoteNodeSnapshot,
+    effective_node_prefix, redact_inbound_for_cluster_export, ClusterExportPayload,
+    ClusterShoesSummary, ClusterSystemSummary, RemoteNodeSnapshot,
 };
 use crate::crypto_util::{
     generate_random_alnum, generate_reality_keypair, generate_self_signed_cert,
@@ -69,11 +72,92 @@ fn internal_err(e: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
     err_json(StatusCode::INTERNAL_SERVER_ERROR, e)
 }
 
+fn is_https_request(state: &AppState, headers: &HeaderMap) -> bool {
+    if state.listener_scheme == "https" {
+        return true;
+    }
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
+}
+
+fn verify_same_origin_if_cookie_mutation(req: &Request) -> bool {
+    if req.method().is_safe() || has_bearer_token(req.headers()) {
+        return true;
+    }
+    let origin_hdr = req
+        .headers()
+        .get(header::ORIGIN)
+        .or_else(|| req.headers().get(header::REFERER))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(origin_raw) = origin_hdr else {
+        return true;
+    };
+    let Ok(origin_url) = url::Url::parse(origin_raw) else {
+        return false;
+    };
+    let Some(origin_host) = origin_url.host_str() else {
+        return false;
+    };
+    let origin_host_norm = origin_host.trim_matches(['[', ']']).to_ascii_lowercase();
+
+    let expected_host_raw = req
+        .headers()
+        .get("x-forwarded-host")
+        .or_else(|| req.headers().get(header::HOST))
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let expected_host = strip_host_port(expected_host_raw).to_ascii_lowercase();
+    if expected_host.is_empty() {
+        return true;
+    }
+    origin_host_norm == expected_host
+}
+
+async fn security_headers_middleware(req: Request, next: Next) -> Response {
+    let is_api = req.uri().path().starts_with("/api/");
+    let mut resp = next.run(req).await;
+    let hdrs = resp.headers_mut();
+    hdrs.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    hdrs.insert(
+        header::X_FRAME_OPTIONS,
+        header::HeaderValue::from_static("SAMEORIGIN"),
+    );
+    hdrs.insert(
+        header::REFERRER_POLICY,
+        header::HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    if is_api && !hdrs.contains_key(header::CACHE_CONTROL) {
+        hdrs.insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store"),
+        );
+    }
+    resp
+}
+
+async fn api_health() -> ApiResult {
+    ok_json(json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION") }))
+}
+
 async fn require_auth(
     State(state): State<Arc<AppState>>,
     req: Request,
     next: Next,
 ) -> Result<Response, (StatusCode, Json<Value>)> {
+    if !verify_same_origin_if_cookie_mutation(&req) {
+        return Err(err_json(
+            StatusCode::FORBIDDEN,
+            "Cross-origin request blocked (CSRF check failed)",
+        ));
+    }
     if let Some(tok) = extract_token_from_headers(req.headers()) {
         if state.sessions.validate(&tok).is_some() {
             return Ok(next.run(req).await);
@@ -264,9 +348,11 @@ pub fn build_inner_router(state: Arc<AppState>) -> Router {
         .route("/cluster/export", get(api_cluster_export));
 
     Router::new()
+        .route("/health", get(api_health))
         .nest("/api", public_api.merge(protected_api))
         .route("/sub/{token}", get(public_subscription_handler))
         .fallback(serve_spa)
+        .layer(middleware::from_fn(security_headers_middleware))
         .with_state(state)
 }
 
@@ -358,22 +444,34 @@ async fn api_login(
     Json(req): Json<LoginReq>,
 ) -> Result<Response, (StatusCode, Json<Value>)> {
     let client_ip = extract_client_ip(&headers);
-    let user_trimmed = req.username.trim();
+    let user_trimmed = req.username.trim().to_string();
 
-    if let Some(wait_secs) = state.login_guard.check_locked() {
+    if req.password.len() > 1024 {
+        return Err(err_json(
+            StatusCode::BAD_REQUEST,
+            "Password length exceeds limit",
+        ));
+    }
+
+    if let Some(wait_secs) = state.login_guard.check_locked(&client_ip) {
         return Err(err_json(
             StatusCode::TOO_MANY_REQUESTS,
             format!("Too many failed login attempts. Try again in {wait_secs}s."),
         ));
     }
-    let valid = state
-        .db
-        .verify_user(user_trimmed, &req.password)
-        .map_err(internal_err)?;
+    let db_for_verify = state.db.clone();
+    let user_for_verify = user_trimmed.clone();
+    let pwd_for_verify = req.password.clone();
+    let valid = tokio::task::spawn_blocking(move || {
+        db_for_verify.verify_user(&user_for_verify, &pwd_for_verify)
+    })
+    .await
+    .map_err(internal_err)?
+    .map_err(internal_err)?;
     if !valid {
-        let lock_secs = state.login_guard.record_failure();
+        let lock_secs = state.login_guard.record_failure(&client_ip);
         state.telegram.notify_login_failure(
-            user_trimmed,
+            &user_trimmed,
             &client_ip,
             "用户名或密码错误",
             lock_secs,
@@ -413,9 +511,9 @@ async fn api_login(
                 format!("密码 + 应急恢复码 (剩余 {remaining} 个)")
             }
             crate::totp::TotpVerifyOutcome::Invalid => {
-                let lock_secs = state.login_guard.record_failure();
+                let lock_secs = state.login_guard.record_failure(&client_ip);
                 state.telegram.notify_login_failure(
-                    user_trimmed,
+                    &user_trimmed,
                     &client_ip,
                     "二步验证码 (2FA) 错误",
                     lock_secs,
@@ -436,19 +534,19 @@ async fn api_login(
         "账号密码".to_string()
     };
 
-    state.login_guard.record_success();
+    state.login_guard.record_success(&client_ip);
     state
         .telegram
-        .notify_login_success(user_trimmed, &client_ip, &auth_detail);
+        .notify_login_success(&user_trimmed, &client_ip, &auth_detail);
 
     let ttl = state
         .db
         .get_settings()
         .map(|s| s.session_ttl_hours)
         .unwrap_or(168);
-    let token = state.sessions.create_session(user_trimmed, ttl);
+    let token = state.sessions.create_session(&user_trimmed, ttl);
     let max_age = ttl.saturating_mul(3600);
-    let secure_attr = if state.listener_scheme == "https" {
+    let secure_attr = if is_https_request(&state, &headers) {
         "; Secure"
     } else {
         ""
@@ -478,7 +576,14 @@ async fn api_logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     if let Some(tok) = extract_token_from_headers(&headers) {
         state.sessions.revoke(&tok);
     }
-    let clear = format!("{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
+    let secure_attr = if is_https_request(&state, &headers) {
+        "; Secure"
+    } else {
+        ""
+    };
+    let clear = format!(
+        "{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax{secure_attr}; Max-Age=0"
+    );
     let mut resp = Json(json!({ "ok": true })).into_response();
     resp.headers_mut()
         .insert(header::SET_COOKIE, clear.parse().unwrap());
@@ -1242,7 +1347,18 @@ async fn api_keygen_vless_encryption(
     let lifetime = if q.lifetime.trim().is_empty() {
         "600s"
     } else {
-        q.lifetime.trim()
+        let lt = q.lifetime.trim();
+        let valid_lt = !lt.is_empty()
+            && lt.len() <= 16
+            && !lt.starts_with('-')
+            && lt.bytes().all(|b| b.is_ascii_digit() || matches!(b, b's' | b'm' | b'h' | b'd'))
+            && lt.bytes().next().is_some_and(|b| b.is_ascii_digit());
+        if !valid_lt {
+            return Err(bad_req(
+                "Invalid lifetime format (expected e.g. 600s, 10m, 1h, 1d)",
+            ));
+        }
+        lt
     };
 
     let output = tokio::process::Command::new(&bin)
@@ -2283,6 +2399,10 @@ async fn api_cluster_export(
     let inbounds: Vec<crate::models::Inbound> = all_inbounds
         .into_iter()
         .filter(|i| i.enable && i.protocol != "portforward")
+        .map(|mut i| {
+            redact_inbound_for_cluster_export(&mut i);
+            i
+        })
         .collect();
     let cert_pems = collect_public_cert_pems(&inbounds, &certs);
 
@@ -2469,21 +2589,33 @@ async fn api_cluster_test_node(
     State(state): State<Arc<AppState>>,
     Json(req): Json<TestClusterNodeReq>,
 ) -> ApiResult {
+    let normalized_req_url =
+        crate::db::normalize_cluster_api_url(&req.api_url).map_err(bad_req)?;
     let token = if !req.api_token.trim().is_empty() {
         req.api_token.trim().to_string()
     } else if req.node_id > 0 {
-        state
+        let saved = state
             .db
             .get_cluster_node(req.node_id)
-            .map_err(internal_err)?
-            .map(|n| n.api_token)
-            .unwrap_or_default()
+            .map_err(internal_err)?;
+        match saved {
+            Some(n) => {
+                let saved_norm = crate::db::normalize_cluster_api_url(&n.api_url).unwrap_or_default();
+                if saved_norm != normalized_req_url {
+                    return Err(bad_req(
+                        "Provide an API token explicitly when testing a different URL than the saved node",
+                    ));
+                }
+                n.api_token
+            }
+            None => String::new(),
+        }
     } else {
         String::new()
     };
     let res = state
         .cluster
-        .test_connection(&req.api_url, &token, req.allow_insecure)
+        .test_connection(&normalized_req_url, &token, req.allow_insecure)
         .await
         .map_err(bad_req)?;
     ok_json(res)
@@ -2539,6 +2671,7 @@ async fn api_cluster_delete_node(
 
 // ==================== Subscriptions ====================
 
+#[allow(clippy::too_many_arguments)]
 fn render_subscription_for_state(
     local_inbounds: &[crate::models::Inbound],
     local_certs: &[CertificateRecord],
@@ -2848,7 +2981,13 @@ async fn public_subscription_handler(
         .body(Body::from(payload.body))
         .unwrap();
 
-    if let Ok(hv) = sub.name.parse() {
+    let title_val = if sub.name.is_ascii() {
+        sub.name.clone()
+    } else {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        format!("base64:{}", STANDARD.encode(sub.name.as_bytes()))
+    };
+    if let Ok(hv) = title_val.parse() {
         resp.headers_mut().insert("profile-title", hv);
     }
     resp
@@ -2921,7 +3060,7 @@ async fn api_totp_status(State(state): State<Arc<AppState>>) -> ApiResult {
 }
 
 async fn api_totp_setup(State(state): State<Arc<AppState>>) -> ApiResult {
-    let (secret, otpauth_uri, account) = state.db.begin_totp_setup().map_err(internal_err)?;
+    let (secret, otpauth_uri, account) = state.db.begin_totp_setup().map_err(bad_req)?;
     ok_json(json!({
         "secret": secret,
         "otpauth_uri": otpauth_uri,
@@ -2938,12 +3077,17 @@ struct TotpVerifyActionReq {
 
 async fn api_totp_enable(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(req): Json<TotpVerifyActionReq>,
 ) -> ApiResult {
     let recovery_codes = state
         .db
         .enable_totp(&req.current_password, &req.code)
         .map_err(bad_req)?;
+    // Revoke all other sessions while keeping current admin session alive so recovery codes can be saved
+    state
+        .sessions
+        .revoke_except(extract_token_from_headers(&headers).as_deref());
     ok_json(json!({
         "enabled": true,
         "recovery_codes": recovery_codes,
@@ -2952,12 +3096,16 @@ async fn api_totp_enable(
 
 async fn api_totp_disable(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(req): Json<TotpVerifyActionReq>,
 ) -> ApiResult {
     state
         .db
         .disable_totp_authenticated(&req.current_password, &req.code)
         .map_err(bad_req)?;
+    state
+        .sessions
+        .revoke_except(extract_token_from_headers(&headers).as_deref());
     ok_json(json!({ "enabled": false }))
 }
 
@@ -2984,6 +3132,7 @@ struct ChangePwdReq {
 
 async fn api_change_password(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(req): Json<ChangePwdReq>,
 ) -> Result<Response, (StatusCode, Json<Value>)> {
     state
@@ -2995,7 +3144,14 @@ async fn api_change_password(
         )
         .map_err(bad_req)?;
     state.sessions.revoke_all();
-    let clear = format!("{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
+    let secure_attr = if is_https_request(&state, &headers) {
+        "; Secure"
+    } else {
+        ""
+    };
+    let clear = format!(
+        "{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax{secure_attr}; Max-Age=0"
+    );
     let mut resp = Json(json!({ "ok": true, "data": true })).into_response();
     resp.headers_mut()
         .insert(header::SET_COOKIE, clear.parse().unwrap());
@@ -3034,9 +3190,20 @@ async fn restore_and_apply(state: Arc<AppState>, bytes: Vec<u8>) -> ApiResult {
 
 async fn apply_post_restore(state: &AppState, pre_backup: String) -> ApiResult {
     state.sessions.revoke_all();
+    state.cluster.clear_snapshots();
     if let Ok(settings) = state.db.get_settings() {
         state.set_base_path(&settings.panel_base_path);
+        if !settings.panel_cert_file.trim().is_empty() && !settings.panel_key_file.trim().is_empty()
+        {
+            let _ = reload_panel_https_if_matching(
+                state,
+                std::path::Path::new(settings.panel_cert_file.trim()),
+                std::path::Path::new(settings.panel_key_file.trim()),
+            )
+            .await;
+        }
     }
+    state.telegram.notify_settings_changed();
     // Reload shoes config with restored inbounds/certs/routing (log warning if shoes bin missing)
     let reload_note = match state.proc_mgr.reload_config_locked().await {
         Ok(_) => None,
@@ -3146,22 +3313,29 @@ async fn api_backup_tg_test(
     Json(req): Json<TgBackupTestReq>,
 ) -> ApiResult {
     let settings = state.db.get_settings().map_err(internal_err)?;
+    let saved_base =
+        crate::telegram::validate_tg_api_base(&settings.tg_bot.api_base_url).unwrap_or_else(|_| {
+            "https://api.telegram.org".to_string()
+        });
+    let effective_base = if !req.api_base_url.trim().is_empty() {
+        crate::telegram::validate_tg_api_base(&req.api_base_url).map_err(bad_req)?
+    } else {
+        saved_base.clone()
+    };
     let token = if !req.tg_bot_token.trim().is_empty() {
         req.tg_bot_token.trim().to_string()
     } else {
+        if effective_base != saved_base {
+            return Err(bad_req(
+                "Provide the Telegram Bot Token explicitly when testing a different API base URL",
+            ));
+        }
         settings.tg_bot_token.trim().to_string()
     };
     let chat_id = if !req.tg_chat_id.trim().is_empty() {
         req.tg_chat_id.trim().to_string()
     } else {
         settings.tg_chat_id.trim().to_string()
-    };
-    let api_base = if !req.api_base_url.trim().is_empty() {
-        Some(req.api_base_url.trim().to_string())
-    } else if !settings.tg_bot.api_base_url.trim().is_empty() {
-        Some(settings.tg_bot.api_base_url.trim().to_string())
-    } else {
-        None
     };
     let db = state.db.clone();
     let bytes = tokio::task::spawn_blocking(move || db.backup_snapshot())
@@ -3179,7 +3353,7 @@ async fn api_backup_tg_test(
     };
     let caption = build_backup_caption(&state.db, &host);
     let sent = send_backup_to_telegram(
-        api_base.as_deref(),
+        Some(effective_base.as_str()),
         &token,
         &chat_id,
         &filename,
@@ -3196,9 +3370,23 @@ async fn api_tg_notify_test(
     Json(req): Json<TgBackupTestReq>,
 ) -> ApiResult {
     let settings = state.db.get_settings().map_err(internal_err)?;
+    let saved_base =
+        crate::telegram::validate_tg_api_base(&settings.tg_bot.api_base_url).unwrap_or_else(|_| {
+            "https://api.telegram.org".to_string()
+        });
+    let effective_base = if !req.api_base_url.trim().is_empty() {
+        crate::telegram::validate_tg_api_base(&req.api_base_url).map_err(bad_req)?
+    } else {
+        saved_base.clone()
+    };
     let token = if !req.tg_bot_token.trim().is_empty() {
         req.tg_bot_token.trim()
     } else {
+        if effective_base != saved_base {
+            return Err(bad_req(
+                "Provide the Telegram Bot Token explicitly when testing a different API base URL",
+            ));
+        }
         settings.tg_bot_token.trim()
     };
     let chat_id = if !req.tg_chat_id.trim().is_empty() {
@@ -3206,14 +3394,9 @@ async fn api_tg_notify_test(
     } else {
         settings.tg_chat_id.trim()
     };
-    let api_base = if !req.api_base_url.trim().is_empty() {
-        req.api_base_url.trim()
-    } else {
-        settings.tg_bot.api_base_url.trim()
-    };
     let (bot_username, sent_chats) = state
         .telegram
-        .test_bot_notification(token, chat_id, api_base)
+        .test_bot_notification(token, chat_id, &effective_base)
         .await
         .map_err(bad_req)?;
     ok_json(json!({
@@ -4437,5 +4620,196 @@ async fn telegram_group_alert_chat_does_not_grant_admin_or_backup_privileges() -
     assert!(!docs[0].contains("name=\"chat_id\"\r\n\r\n-1001234567890"));
 
     tg_srv.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn p0_security_hardening_regression_suite() -> anyhow::Result<()> {
+    use tower::ServiceExt;
+
+    let tmp = tempfile::tempdir()?;
+    let db = Arc::new(crate::db::Database::open(
+        &tmp.path().join("panel.db"),
+        tmp.path(),
+    )?);
+    let settings = db.get_settings()?;
+    let proc_mgr = crate::process::ShoesProcessManager::new(db.clone());
+    let monitor = crate::monitor::RuntimeMonitor::new(db.clone(), proc_mgr.clone());
+    let state = AppState::new(db.clone(), proc_mgr, monitor, &settings);
+    let app = build_inner_router(state.clone());
+
+    // 1. /health returns 200 OK with security headers
+    let h_resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/health").body(Body::empty())?)
+        .await?;
+    assert_eq!(h_resp.status(), StatusCode::OK);
+    assert_eq!(
+        h_resp
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        h_resp
+            .headers()
+            .get(header::X_FRAME_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("SAMEORIGIN")
+    );
+
+    // 2. Cluster export redacts server-only private keys
+    let mut ib = Inbound {
+        id: 0,
+        tag: String::new(),
+        remark: "RealityNode".into(),
+        enable: true,
+        listen: "0.0.0.0".into(),
+        port: 24443,
+        protocol: "vless".into(),
+        protocol_settings: Default::default(),
+        stream_settings: Default::default(),
+        up_bytes: 0,
+        down_bytes: 0,
+        total_quota_bytes: 0,
+        expiry_time: 0,
+        auto_reset_day: 0,
+        last_reset_month: String::new(),
+        created_at: 0,
+        updated_at: 0,
+        clients: vec![ClientRecord {
+            name: "u1".into(),
+            enable: true,
+            uuid: generate_uuid(),
+            sub_id: "default".into(),
+            ..Default::default()
+        }],
+    };
+    ib.stream_settings.security = "reality".into();
+    ib.stream_settings.reality.private_key = "SUPER_SECRET_REALITY_PRIV".into();
+    ib.stream_settings.reality.public_key = "PUBLIC_REALITY_KEY".into();
+    ib.stream_settings.reality.mldsa65_seed = "SUPER_SECRET_MLDSA_SEED".into();
+    ib.stream_settings.reality.mldsa65_verify = "PUBLIC_MLDSA_VERIFY".into();
+    ib.protocol_settings.vless_decryption = "SUPER_SECRET_DEC".into();
+    ib.protocol_settings.vless_encryption = "PUBLIC_ENC".into();
+    db.create_inbound(ib)?;
+    let cluster_tok = db.rotate_cluster_api_token()?;
+
+    let exp_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/cluster/export")
+                .header("X-Cluster-Token", &cluster_tok)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(exp_resp.status(), StatusCode::OK);
+    let exp_body = String::from_utf8(
+        axum::body::to_bytes(exp_resp.into_body(), 1024 * 1024)
+            .await?
+            .to_vec(),
+    )?;
+    assert!(!exp_body.contains("SUPER_SECRET_REALITY_PRIV"));
+    assert!(!exp_body.contains("SUPER_SECRET_MLDSA_SEED"));
+    assert!(!exp_body.contains("SUPER_SECRET_DEC"));
+    assert!(exp_body.contains("PUBLIC_REALITY_KEY"));
+    assert!(exp_body.contains("PUBLIC_MLDSA_VERIFY"));
+
+    // 3. Login + CSRF check on Cookie-authenticated mutation
+    let session_tok = state.sessions.create_session("admin", 24);
+    let csrf_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/shoes/logs/clear")
+                .header(header::HOST, "panel.example.com:54321")
+                .header(header::ORIGIN, "https://evil.attacker.com")
+                .header(header::COOKIE, format!("{SESSION_COOKIE_NAME}={session_tok}"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(csrf_resp.status(), StatusCode::FORBIDDEN);
+
+    // 4. 2FA overwrite bypass is blocked once enabled
+    let (sec1, _, _) = db.begin_totp_setup()?;
+    let now_secs = chrono::Utc::now().timestamp();
+    let sec1_bytes = crate::totp::decode_base32(&sec1)?;
+    let code1 = crate::totp::format_totp_code(crate::totp::compute_totp_at_step(
+        &sec1_bytes,
+        (now_secs as u64) / 30,
+    ));
+    db.enable_totp("admin", &code1)?;
+    assert!(
+        db.begin_totp_setup().is_err(),
+        "begin_totp_setup must fail when 2FA is already enabled"
+    );
+
+    // 5. Stored-token SSRF exfiltration blocked on cluster test & telegram test
+    let saved_node = db.save_cluster_node(ClusterNodeRecord {
+        id: 0,
+        name: "HK".into(),
+        region: "HK".into(),
+        region_flag: "🇭🇰".into(),
+        api_url: "https://hk.example.com:54321".into(),
+        api_token: "STORED_CLUSTER_SECRET".into(),
+        share_host_override: String::new(),
+        node_prefix: String::new(),
+        enable: true,
+        include_in_sub: true,
+        allow_insecure: false,
+        sort_order: 0,
+        remark: String::new(),
+        created_at: 0,
+        updated_at: 0,
+    })?;
+    let ssrf_cluster = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/cluster/nodes/test")
+                .header(header::AUTHORIZATION, format!("Bearer {session_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "node_id": saved_node.id,
+                        "api_url": "https://attacker.example.com",
+                        "api_token": "",
+                        "allow_insecure": false
+                    })
+                    .to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(ssrf_cluster.status(), StatusCode::BAD_REQUEST);
+
+    db.set_setting_kv("tg_bot_token", "123456:STORED_TG_SECRET")?;
+    let ssrf_tg = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/settings/tg-notify-test")
+                .header(header::AUTHORIZATION, format!("Bearer {session_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "tg_bot_token": "",
+                        "tg_chat_id": "10001",
+                        "api_base_url": "https://attacker.example.com"
+                    })
+                    .to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(ssrf_tg.status(), StatusCode::BAD_REQUEST);
+
+    // Metadata IP rejected in cluster & telegram URL validators
+    assert!(crate::db::normalize_cluster_api_url("http://169.254.169.254/latest").is_err());
+    assert!(crate::telegram::validate_tg_api_base("http://169.254.169.254").is_err());
+
     Ok(())
 }

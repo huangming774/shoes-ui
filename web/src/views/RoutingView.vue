@@ -566,26 +566,66 @@
     </a-tabs>
 
     <!-- Outbound Group Modal -->
-    <a-modal v-model:open="groupModalOpen" :title="groupForm.id ? `${t('app.edit')} · ${groupForm.name}` : t('routing.addGroup')" width="820px" @ok="saveGroup">
+    <a-modal v-model:open="groupModalOpen" :title="groupForm.id ? `${t('app.edit')} · ${groupForm.name}` : t('routing.addGroup')" width="min(840px, calc(100vw - 24px))" @ok="saveGroup">
       <a-form layout="vertical">
         <a-row :gutter="12">
-          <a-col :span="9">
+          <a-col :xs="24" :sm="9">
             <a-form-item :label="t('routing.groupName')" required>
               <a-input v-model:value="groupForm.name" placeholder="warp / proxy-out" />
             </a-form-item>
           </a-col>
-          <a-col :span="8">
+          <a-col :xs="24" :sm="9">
             <a-form-item :label="t('routing.groupType')">
               <a-select v-model:value="groupForm.group_type">
-                <a-select-option value="selector">selector (手动选择)</a-select-option>
-                <a-select-option value="url-test">url-test (自动测速)</a-select-option>
-                <a-select-option value="round-robin">round-robin (轮询)</a-select-option>
+                <a-select-option value="selector">selector ({{ t('routing.groupTypeSelector') }})</a-select-option>
+                <a-select-option value="url-test">url-test ({{ t('routing.groupTypeUrlTest') }})</a-select-option>
+                <a-select-option value="round-robin">round-robin ({{ t('routing.groupTypeRoundRobin') }})</a-select-option>
               </a-select>
             </a-form-item>
           </a-col>
-          <a-col :span="7">
+          <a-col :xs="24" :sm="6">
             <a-form-item :label="t('app.enable')">
               <a-switch v-model:checked="groupForm.enable" />
+            </a-form-item>
+          </a-col>
+        </a-row>
+
+        <a-row :gutter="12">
+          <a-col v-if="groupForm.group_type === 'selector'" :xs="24" :sm="12">
+            <a-form-item :label="t('routing.defaultMember')">
+              <a-select v-model:value="groupForm.default_member" allow-clear :placeholder="t('routing.defaultMemberPlaceholder')">
+                <a-select-option v-for="(m, i) in groupForm.members" :key="i" :value="m.name" :disabled="!m.name">
+                  {{ m.name || `#${i + 1}` }}
+                </a-select-option>
+              </a-select>
+            </a-form-item>
+          </a-col>
+          <a-col :xs="24" :sm="groupForm.group_type === 'selector' ? 12 : 24">
+            <a-form-item :label="t('app.remark')">
+              <a-input v-model:value="groupForm.remark" />
+            </a-form-item>
+          </a-col>
+        </a-row>
+
+        <a-row v-if="groupForm.group_type === 'url-test'" :gutter="12">
+          <a-col :xs="24" :sm="10">
+            <a-form-item :label="t('routing.testUrl')">
+              <a-input v-model:value="groupForm.test_url" placeholder="https://www.gstatic.com/generate_204" />
+            </a-form-item>
+          </a-col>
+          <a-col :xs="8" :sm="5">
+            <a-form-item :label="t('routing.testIntervalSec')">
+              <a-input-number v-model:value="groupForm.interval_secs" :min="15" :max="86400" style="width: 100%" />
+            </a-form-item>
+          </a-col>
+          <a-col :xs="8" :sm="5">
+            <a-form-item :label="t('routing.testTimeoutMs')">
+              <a-input-number v-model:value="groupForm.timeout_ms" :min="500" :max="30000" style="width: 100%" />
+            </a-form-item>
+          </a-col>
+          <a-col :xs="8" :sm="4">
+            <a-form-item :label="t('routing.testToleranceMs')">
+              <a-input-number v-model:value="groupForm.tolerance_ms" :min="0" :max="5000" style="width: 100%" />
             </a-form-item>
           </a-col>
         </a-row>
@@ -1294,18 +1334,32 @@
               <a-button size="small" danger type="text" @click="dnsForm.servers.splice(idx, 1)">✕</a-button>
             </a-col>
           </a-row>
-          <a-row v-if="s.url !== 'system'" :gutter="8">
-            <a-col :span="8">
+          <a-row v-if="s.url !== 'system'" :gutter="8" style="margin-bottom: 6px">
+            <a-col :xs="24" :sm="8">
               <a-input v-model:value="s.server_name" size="small" :placeholder="t('routing.dnsServerName')" />
             </a-col>
-            <a-col :span="8">
+            <a-col :xs="24" :sm="8">
               <a-input v-model:value="s.bootstrap_url" size="small" :placeholder="t('routing.dnsBootstrap')" />
             </a-col>
-            <a-col :span="8">
+            <a-col :xs="24" :sm="8">
               <a-select v-model:value="s.client_chain" size="small" allow-clear style="width: 100%" :placeholder="t('routing.dnsClientChain')">
                 <a-select-option value="">direct</a-select-option>
                 <a-select-option v-for="g in groups" :key="g.name" :value="g.name">{{ g.name }}</a-select-option>
               </a-select>
+            </a-col>
+          </a-row>
+          <a-row :gutter="8">
+            <a-col :xs="12" :sm="6">
+              <a-input-number v-model:value="s.timeout_secs" size="small" :min="1" :max="60" style="width: 100%" :placeholder="t('routing.dnsTimeoutSec')" />
+            </a-col>
+            <a-col :xs="12" :sm="6">
+              <a-input-number v-model:value="s.connect_timeout_secs" size="small" :min="1" :max="60" style="width: 100%" :placeholder="t('routing.dnsConnectTimeoutSec')" />
+            </a-col>
+            <a-col :xs="12" :sm="6">
+              <a-input-number v-model:value="s.attempts" size="small" :min="1" :max="10" style="width: 100%" :placeholder="t('routing.dnsAttempts')" />
+            </a-col>
+            <a-col :xs="12" :sm="6">
+              <a-input-number v-model:value="s.native_cache_secs" size="small" :min="0" :max="86400" style="width: 100%" :placeholder="t('routing.dnsCacheSec')" />
             </a-col>
           </a-row>
         </div>
@@ -1578,33 +1632,37 @@ function hostsRowsToMap(rows) {
 }
 
 async function loadAll() {
-  const [gs, rss, rs, dgs, cp, st] = await Promise.all([
-    api.listOutboundGroups().catch(() => []),
-    api.listRuleSources().catch(() => []),
-    api.listRoutingRules().catch(() => []),
-    api.listDnsGroups().catch(() => []),
-    api.clashProxies().catch(() => ({ proxies: {} })),
-    api.getSettings().catch(() => null),
-  ]);
-  groups.value = gs;
-  ruleSources.value = rss;
-  rules.value = rs;
-  dnsGroups.value = dgs;
-  if (!egressOptsInitialized.value && gs.length > 0) {
-    const warp = gs.find((g) => g.enable && g.name.toLowerCase().includes('warp'));
-    const firstEnabled = gs.find((g) => g.enable);
-    if (warp) egressOpts.selectedGroups = [warp.name];
-    else if (firstEnabled) egressOpts.selectedGroups = [firstEnabled.name];
-    egressOptsInitialized.value = true;
-  }
-  const map = cp?.proxies || {};
-  liveGroups.value = Object.values(map).filter((p) => ['Selector', 'URLTest', 'LoadBalance'].includes(p.type));
-  if (st?.settings) {
-    fullSettingsCache.value = st.settings;
-    const cg = st.settings.core_global || {};
-    defaultDnsForm.default_dns_group = cg.default_dns_group || '';
-    defaultDnsForm.default_dns_ip_strategy = cg.default_dns_ip_strategy || '';
-    defaultDnsForm.hostsRows = hostsMapToRows(cg.default_dns_hosts);
+  try {
+    const [gs, rss, rs, dgs, cp, st] = await Promise.all([
+      api.listOutboundGroups(),
+      api.listRuleSources(),
+      api.listRoutingRules(),
+      api.listDnsGroups(),
+      api.clashProxies().catch(() => ({ proxies: {} })),
+      api.getSettings().catch(() => null),
+    ]);
+    groups.value = gs || [];
+    ruleSources.value = rss || [];
+    rules.value = rs || [];
+    dnsGroups.value = dgs || [];
+    if (!egressOptsInitialized.value && groups.value.length > 0) {
+      const warp = groups.value.find((g) => g.enable && g.name.toLowerCase().includes('warp'));
+      const firstEnabled = groups.value.find((g) => g.enable);
+      if (warp) egressOpts.selectedGroups = [warp.name];
+      else if (firstEnabled) egressOpts.selectedGroups = [firstEnabled.name];
+      egressOptsInitialized.value = true;
+    }
+    const map = cp?.proxies || {};
+    liveGroups.value = Object.values(map).filter((p) => ['Selector', 'URLTest', 'LoadBalance'].includes(p.type));
+    if (st?.settings) {
+      fullSettingsCache.value = st.settings;
+      const cg = st.settings.core_global || {};
+      defaultDnsForm.default_dns_group = cg.default_dns_group || '';
+      defaultDnsForm.default_dns_ip_strategy = cg.default_dns_ip_strategy || '';
+      defaultDnsForm.hostsRows = hostsMapToRows(cg.default_dns_hosts);
+    }
+  } catch (e) {
+    message.error(e.message);
   }
 }
 
@@ -2305,6 +2363,10 @@ function addDnsServerRow() {
     server_name: '',
     bootstrap_url: '',
     client_chain: '',
+    timeout_secs: null,
+    connect_timeout_secs: null,
+    attempts: null,
+    native_cache_secs: null,
   });
 }
 
@@ -2347,6 +2409,10 @@ function openEditDnsGroup(rec) {
       server_name: s.server_name || '',
       bootstrap_url: s.bootstrap_url || '',
       client_chain: s.client_chain || '',
+      timeout_secs: s.timeout_secs ?? null,
+      connect_timeout_secs: s.connect_timeout_secs ?? null,
+      attempts: s.attempts ?? null,
+      native_cache_secs: s.native_cache_secs ?? null,
     })),
     hostsRows: hostsMapToRows(copy.hosts),
   });

@@ -536,6 +536,9 @@ pub fn build_uri(ib: &Inbound, c: &ClientRecord, host: &str, name: &str) -> Stri
                         params.push(format!("sid={}", enc_query(sid.trim())));
                     }
                 }
+                if !ss.reality.mldsa65_verify.trim().is_empty() {
+                    params.push(format!("pqv={}", enc_query(ss.reality.mldsa65_verify.trim())));
+                }
             } else if ss.security == "tls" {
                 params.push("security=tls".to_string());
                 let sni = effective_tls_sni(ib);
@@ -641,6 +644,14 @@ pub fn build_uri(ib: &Inbound, c: &ClientRecord, host: &str, name: &str) -> Stri
             if !sni.is_empty() {
                 params.push(format!("sni={}", enc_query(&sni)));
             }
+            if let Ok(Some(ports)) =
+                crate::yaml_gen::normalize_port_range_spec(ib.port, &ps.port_range)
+            {
+                params.push(format!("mport={}", enc_query(&ports)));
+            }
+            if ps.zero_rtt_handshake {
+                params.push("zero_rtt_handshake=1".to_string());
+            }
             if ss.tls.allow_insecure {
                 params.push("allow_insecure=1".to_string());
                 params.push("insecure=1".to_string());
@@ -668,6 +679,9 @@ pub fn build_uri(ib: &Inbound, c: &ClientRecord, host: &str, name: &str) -> Stri
                     if !sid.trim().is_empty() {
                         params.push(format!("sid={}", enc_query(sid.trim())));
                     }
+                }
+                if !ss.reality.mldsa65_verify.trim().is_empty() {
+                    params.push(format!("pqv={}", enc_query(ss.reality.mldsa65_verify.trim())));
                 }
             } else {
                 let sni = effective_tls_sni(ib);
@@ -704,8 +718,9 @@ pub fn build_uri(ib: &Inbound, c: &ClientRecord, host: &str, name: &str) -> Stri
             } else {
                 addr
             };
+            let padding_str = if ps.padding { "true" } else { "false" };
             format!(
-                "naive+https://{}:{}@{}:{}?padding=true#{}",
+                "naive+https://{}:{}@{}:{}?padding={padding_str}#{}",
                 enc_userinfo(uname),
                 enc_userinfo(c.password.trim()),
                 sni_host,
@@ -919,9 +934,19 @@ fn build_shoes_client_snippet(ib: &Inbound, c: &ClientRecord, host: &str, name: 
             m
         }
         "tuic" => {
-            json!({"type": "tuic", "uuid": c.uuid.trim(), "password": c.password.trim(), "udp_enabled": true})
+            let mut m = json!({"type": "tuic", "uuid": c.uuid.trim(), "password": c.password.trim(), "udp_enabled": true});
+            if ps.zero_rtt_handshake {
+                m["zero_rtt_handshake"] = json!(true);
+            }
+            m
         }
-        "anytls" => json!({"type": "anytls", "password": c.password.trim(), "udp_enabled": true}),
+        "anytls" => {
+            let mut m = json!({"type": "anytls", "password": c.password.trim(), "udp_enabled": ps.udp_enabled});
+            if !ps.padding_scheme.is_empty() {
+                m["padding_scheme"] = json!(ps.padding_scheme);
+            }
+            m
+        }
         "naiveproxy" => {
             let uname = if c.username.trim().is_empty() {
                 c.name.trim()
@@ -1400,6 +1425,14 @@ fn build_clash_proxy(ib: &Inbound, c: &ClientRecord, host: &str, name: &str) -> 
                 "congestion-controller": "bbr",
                 "skip-cert-verify": ss.tls.allow_insecure,
             });
+            if let Ok(Some(ports)) =
+                crate::yaml_gen::normalize_port_range_spec(ib.port, &ps.port_range)
+            {
+                obj["ports"] = json!(ports);
+            }
+            if ps.zero_rtt_handshake {
+                obj["reduce-rtt"] = json!(true);
+            }
             let sni = effective_tls_sni(ib);
             if !sni.is_empty() {
                 obj["sni"] = json!(sni);
@@ -1819,6 +1852,22 @@ fn build_singbox_outbound(
                 "congestion_control": "bbr",
                 "udp_relay_mode": "native",
             });
+            if ps.zero_rtt_handshake {
+                obj["zero_rtt_handshake"] = json!(true);
+            }
+            if let Ok(Some(ports)) =
+                crate::yaml_gen::normalize_port_range_spec(ib.port, &ps.port_range)
+            {
+                let sb_ports: Vec<String> = ports
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.replace('-', ":"))
+                    .collect();
+                if !sb_ports.is_empty() {
+                    obj["server_ports"] = json!(sb_ports);
+                }
+            }
             if let Some(t) = tls_block {
                 obj["tls"] = t;
             }
@@ -2118,6 +2167,21 @@ fn map_policy_to_singbox_tag(raw: &str) -> String {
     }
 }
 
+fn normalize_singbox_rule_obj(mut obj: JsonValue) -> JsonValue {
+    // Migrate legacy `"outbound": "block" | "reject"` to sing-box 1.11+/1.12+ `"action": "reject"`
+    if let Some(map) = obj.as_object_mut() {
+        let is_legacy_block = map
+            .get("outbound")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|o| o.eq_ignore_ascii_case("block") || o.eq_ignore_ascii_case("reject"));
+        if is_legacy_block {
+            map.remove("outbound");
+            map.insert("action".to_string(), json!("reject"));
+        }
+    }
+    obj
+}
+
 fn parse_singbox_custom_rules(raw: &str) -> Vec<JsonValue> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -2125,11 +2189,11 @@ fn parse_singbox_custom_rules(raw: &str) -> Vec<JsonValue> {
     }
     if trimmed.starts_with('[') {
         if let Ok(JsonValue::Array(arr)) = serde_json::from_str::<JsonValue>(trimmed) {
-            return arr;
+            return arr.into_iter().map(normalize_singbox_rule_obj).collect();
         }
     } else if trimmed.starts_with('{') {
         if let Ok(obj) = serde_json::from_str::<JsonValue>(trimmed) {
-            return vec![obj];
+            return vec![normalize_singbox_rule_obj(obj)];
         }
     }
 
@@ -2150,21 +2214,26 @@ fn parse_singbox_custom_rules(raw: &str) -> Vec<JsonValue> {
         if val.is_empty() || outbound.is_empty() {
             continue;
         }
-        let rule = match kind.as_str() {
-            "DOMAIN" => json!({ "domain": [val], "outbound": outbound }),
-            "DOMAIN-SUFFIX" => json!({ "domain_suffix": [val], "outbound": outbound }),
-            "DOMAIN-KEYWORD" => json!({ "domain_keyword": [val], "outbound": outbound }),
-            "IP-CIDR" | "IP-CIDR6" => json!({ "ip_cidr": [val], "outbound": outbound }),
+        let mut rule = match kind.as_str() {
+            "DOMAIN" => json!({ "domain": [val] }),
+            "DOMAIN-SUFFIX" => json!({ "domain_suffix": [val] }),
+            "DOMAIN-KEYWORD" => json!({ "domain_keyword": [val] }),
+            "IP-CIDR" | "IP-CIDR6" => json!({ "ip_cidr": [val] }),
             "DST-PORT" => {
                 if let Ok(p) = val.parse::<u16>() {
-                    json!({ "port": [p], "outbound": outbound })
+                    json!({ "port": [p] })
                 } else {
                     continue;
                 }
             }
-            "PROCESS-NAME" => json!({ "process_name": [val], "outbound": outbound }),
+            "PROCESS-NAME" => json!({ "process_name": [val] }),
             _ => continue,
         };
+        if outbound == "block" {
+            rule["action"] = json!("reject");
+        } else {
+            rule["outbound"] = json!(outbound);
+        }
         rules.push(rule);
     }
     rules
@@ -2306,8 +2375,10 @@ fn resolve_node_region(
     None
 }
 
+type RegionEntry = (String, Option<(String, String, usize)>);
+
 fn build_region_groups(
-    entries: &[(String, Option<(String, String, usize)>)],
+    entries: &[RegionEntry],
     multi_source: bool,
     enable_region_groups: bool,
 ) -> Vec<RegionGroupSpec> {
@@ -2614,12 +2685,6 @@ fn build_singbox_document(
 
     all_outbounds.extend(outbounds);
     all_outbounds.push(json!({ "tag": "direct", "type": "direct" }));
-    if tpl.enable_adblock
-        || tpl.singbox_custom_rules.to_ascii_lowercase().contains("block")
-        || tpl.singbox_custom_rules.to_ascii_lowercase().contains("reject")
-    {
-        all_outbounds.push(json!({ "tag": "block", "type": "block" }));
-    }
 
     let mut preset_rules: Vec<JsonValue> = Vec::new();
     let mut rule_sets: Vec<JsonValue> = Vec::new();
@@ -2627,7 +2692,7 @@ fn build_singbox_document(
     if tpl.enable_adblock {
         preset_rules.push(json!({
             "domain_suffix": ADBLOCK_DOMAINS,
-            "outbound": "block"
+            "action": "reject"
         }));
     }
 
@@ -2738,6 +2803,9 @@ fn build_singbox_document(
     });
     if !tpl.enable_ipv6 && preset != "minimal" {
         cfg["dns"] = json!({
+            "servers": [
+                { "tag": "local", "type": "local" }
+            ],
             "strategy": "ipv4_only"
         });
     }

@@ -572,7 +572,7 @@ fn normalize_fingerprints(raw_fps: &[String]) -> Result<Vec<Value>> {
                 }
             }
             let hex_only: String = s.chars().filter(|c| !matches!(c, ':' | ' ' | '-')).collect();
-            if hex_only.len() % 2 != 0
+            if !hex_only.len().is_multiple_of(2)
                 || hex_only.is_empty()
                 || !hex_only.chars().all(|c| c.is_ascii_hexdigit())
             {
@@ -1500,9 +1500,7 @@ fn build_rule_source_group_entry(
             insert(&mut dl, "bootstrap_url", str_val(bs));
             insert(&mut rm, "download", Value::Mapping(dl));
         } else {
-            let path = if item.source_type == "local" {
-                item.path.trim().replace('\\', "/")
-            } else if !item.path.trim().is_empty() {
+            let path = if item.source_type == "local" || !item.path.trim().is_empty() {
                 item.path.trim().replace('\\', "/")
             } else {
                 crate::ops_util::managed_rule_file_path(data_dir, &g.name, idx, item)
@@ -2966,7 +2964,7 @@ pub async fn validated_config(db: &Database, settings: &PanelSettings) -> Result
             .tempfile_in(parent)?;
         tmp.write_all(yaml.as_bytes())?;
         let tmp_path = tmp.into_temp_path();
-        let output = tokio::process::Command::new(&bin_path)
+        let output = tokio::process::Command::new(bin_path)
             .arg("check")
             .arg(tmp_path.as_os_str())
             .output()
@@ -3114,11 +3112,13 @@ pub fn build_egress_probe_yaml(
         insert(&mut wrap, "global_settings", Value::Mapping(gs));
         top_entries.push(Value::Mapping(wrap));
     } else {
-        let mut dns_only = CoreGlobalSettings::default();
-        dns_only.default_dns_group = settings.core_global.default_dns_group.clone();
-        dns_only.default_dns_ip_strategy = settings.core_global.default_dns_ip_strategy.clone();
-        dns_only.default_dns_servers = settings.core_global.default_dns_servers.clone();
-        dns_only.default_dns_hosts = settings.core_global.default_dns_hosts.clone();
+        let dns_only = CoreGlobalSettings {
+            default_dns_group: settings.core_global.default_dns_group.clone(),
+            default_dns_ip_strategy: settings.core_global.default_dns_ip_strategy.clone(),
+            default_dns_servers: settings.core_global.default_dns_servers.clone(),
+            default_dns_hosts: settings.core_global.default_dns_hosts.clone(),
+            ..CoreGlobalSettings::default()
+        };
         if let Some(gs_entry) = build_global_settings_entry(
             Path::new("."),
             &dns_only,

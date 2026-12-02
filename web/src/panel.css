@@ -240,22 +240,38 @@ body {
   flex-wrap: wrap;
 }
 
-.panel-toolbar .ant-btn,
-.login-topbar .ant-btn,
-.panel-language .ant-radio-button-wrapper {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-inline-size: 2.75rem;
-  height: 2.75rem;
+.panel-skip-link {
+  position: fixed;
+  inset-block-start: -100px;
+  inset-inline-start: var(--panel-space-4);
+  z-index: 1000;
+  padding: 0.5rem 0.875rem;
+  border-radius: var(--panel-control-radius);
+  background: var(--panel-accent);
+  color: #fff;
+  font-weight: 600;
+  text-decoration: none;
+  transition: inset-block-start var(--panel-motion-fast) var(--panel-ease);
+}
+
+.panel-skip-link:focus {
+  inset-block-start: var(--panel-space-3);
 }
 
 .panel-toolbar .ant-btn,
 .login-topbar .ant-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 2.5rem;
+  height: 2.5rem;
   padding-inline: var(--panel-space-3);
   background: var(--panel-surface);
   border-color: var(--panel-line);
   box-shadow: none;
+  transition: background-color var(--panel-motion-fast) var(--panel-ease),
+    border-color var(--panel-motion-fast) var(--panel-ease),
+    transform var(--panel-motion-fast) var(--panel-ease);
 }
 
 .panel-toolbar .ant-btn:hover,
@@ -274,15 +290,84 @@ body {
   text-overflow: ellipsis;
 }
 
-.panel-language.ant-radio-group {
-  display: inline-flex;
-  border-radius: var(--panel-control-radius);
+.panel-language.ant-select {
+  min-inline-size: 7.5rem;
 }
 
-.panel-language .ant-radio-button-wrapper-checked:not(.ant-radio-button-wrapper-disabled) {
+.panel-language.ant-select .ant-select-selector {
+  height: 2.5rem !important;
+  align-items: center;
+  border-radius: var(--panel-control-radius) !important;
+  background: var(--panel-surface) !important;
+  border-color: var(--panel-line) !important;
+  padding-inline: var(--panel-space-3) !important;
+}
+
+/* Shared semantic visual helpers across all views (WCAG AA contrast in light & dark themes) */
+.panel-muted {
+  color: var(--panel-muted);
+}
+
+.panel-accent-text {
   color: var(--panel-accent);
-  background: var(--panel-accent-inset);
-  font-weight: 650;
+}
+
+.panel-success-text {
+  color: var(--panel-success);
+}
+
+.panel-warning-text {
+  color: var(--panel-warning);
+}
+
+.panel-danger-text {
+  color: var(--panel-danger);
+}
+
+.panel-sub-card {
+  padding: 0.75rem;
+  margin-block-end: 0.625rem;
+  border-radius: var(--panel-control-radius);
+  border: 1px solid var(--panel-line);
+  background: var(--panel-inset);
+}
+
+.panel-code-pre {
+  max-block-size: 56vh;
+  overflow: auto;
+  padding: 0.75rem;
+  margin: 0;
+  border-radius: var(--panel-control-radius);
+  border: 1px solid var(--panel-line);
+  background: var(--panel-inset);
+  color: var(--panel-text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.8125rem;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.panel-clickable {
+  cursor: pointer;
+}
+
+.panel-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.panel-content .ant-alert {
+  gap: 0.75rem;
+}
+
+.panel-content .ant-alert-content {
+  min-inline-size: 0;
+  flex: 1 1 auto;
+}
+
+.panel-content .ant-alert-action {
+  flex: 0 0 auto;
+  margin-inline-start: 0.5rem;
 }
 
 .panel-status {

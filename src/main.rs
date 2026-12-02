@@ -58,7 +58,7 @@ fn print_help() {
         "shoes-panel v{} — 3x-ui style web panel for cfal/shoes
 
 USAGE:
-  shoes-panel [serve] [--data-dir <DIR>] [--db-url <URL>] [--port <PORT>]
+  shoes-panel [serve] [--data-dir <DIR>] [--db-url <URL>] [--port <PORT>] [--shoes-bin <PATH>] [--public-host <HOST>]
   shoes-panel db status [--data-dir <DIR>] [--db-url <URL>]
   shoes-panel db use-postgres --url <POSTGRES_URL> [--migrate] [--data-dir <DIR>]
   shoes-panel db use-sqlite [--migrate] [--data-dir <DIR>]
@@ -107,7 +107,7 @@ fn first_positional_arg(args: &[String]) -> Option<&str> {
     None
 }
 
-fn run_db_cli(data_dir: &PathBuf, cli_db_url: Option<&str>, args: &[String]) -> Result<()> {
+fn run_db_cli(data_dir: &std::path::Path, cli_db_url: Option<&str>, args: &[String]) -> Result<()> {
     let action = first_positional_arg(args).unwrap_or("status");
 
     let mut url_arg: Option<String> = cli_db_url.map(|s| s.to_string());
@@ -830,10 +830,11 @@ async fn main() -> Result<()> {
         let st = dispatch_state.clone();
         async move {
             let path = req.uri().path().to_string();
-            // Always allow public /sub/{token} at root regardless of panel_base_path
-            if path
-                .strip_prefix("/sub/")
-                .is_some_and(|token| !token.is_empty() && !token.contains('/'))
+            // Always allow public /health and /sub/{token} at root regardless of panel_base_path
+            if path == "/health"
+                || path
+                    .strip_prefix("/sub/")
+                    .is_some_and(|token| !token.is_empty() && !token.contains('/'))
             {
                 return inner.oneshot(req).await;
             }
@@ -875,6 +876,7 @@ async fn main() -> Result<()> {
     );
 
     let make_svc = axum::routing::any_service(app);
+    let shutdown_proc_mgr = proc_mgr.clone();
 
     if scheme == "https" {
         let tls_cfg = axum_server::tls_rustls::RustlsConfig::from_pem_file(
@@ -885,19 +887,76 @@ async fn main() -> Result<()> {
         .context("failed to load panel TLS cert/key")?;
         state.set_panel_tls_config(tls_cfg.clone());
 
+        let handle = axum_server::Handle::new();
+        let shutdown_handle = handle.clone();
+        tokio::spawn(async move {
+            wait_for_shutdown_signal().await;
+            tracing::info!("Shutdown signal received; stopping shoes and HTTPS server...");
+            let _ = shutdown_proc_mgr.stop().await;
+            shutdown_handle.graceful_shutdown(Some(std::time::Duration::from_secs(5)));
+        });
+
         axum_server::bind_rustls(addr, tls_cfg)
+            .handle(handle)
             .serve(make_svc.into_make_service())
             .await?;
     } else {
         let listener = tokio::net::TcpListener::bind(addr).await?;
-        axum::serve(listener, make_svc).await?;
+        axum::serve(listener, make_svc)
+            .with_graceful_shutdown(async move {
+                wait_for_shutdown_signal().await;
+                tracing::info!("Shutdown signal received; stopping shoes and HTTP server...");
+                let _ = shutdown_proc_mgr.stop().await;
+            })
+            .await?;
     }
 
     Ok(())
 }
 
+async fn wait_for_shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    fn find_test_shoes_bin() -> Option<std::path::PathBuf> {
+        if let Ok(env_bin) = std::env::var("SHOES_BIN") {
+            let p = std::path::PathBuf::from(env_bin.trim());
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        [
+            std::path::PathBuf::from("./shoes/target/debug/shoes.exe"),
+            std::path::PathBuf::from("./shoes/target/release/shoes.exe"),
+            std::path::PathBuf::from("../shoes/target/debug/shoes.exe"),
+            std::path::PathBuf::from("./shoes/target/debug/shoes"),
+            std::path::PathBuf::from("./shoes/target/release/shoes"),
+            std::path::PathBuf::from("/usr/local/bin/shoes"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file())
+    }
     use super::*;
     use crate::db::default_client_for_inbound;
     use crate::models::*;
@@ -1273,14 +1332,8 @@ mod tests {
         assert!(sb_sub.body.contains("\"type\": \"vless\""));
 
         // 4. Validate comprehensive multi-protocol YAML with real `shoes check` if shoes binary exists
-        let shoes_bin = [
-            PathBuf::from("./shoes/target/debug/shoes.exe"),
-            PathBuf::from("./shoes/target/release/shoes.exe"),
-            PathBuf::from("../shoes/target/debug/shoes.exe"),
-        ]
-        .into_iter()
-        .find(|p| p.exists())
-        .unwrap_or_else(|| PathBuf::from("./shoes/target/debug/shoes.exe"));
+        let shoes_bin = find_test_shoes_bin()
+            .unwrap_or_else(|| PathBuf::from("./shoes/target/debug/shoes.exe"));
         if shoes_bin.exists() {
             for (port, proto, net, sec, cipher) in [
                 (21001u16, "vmess", "ws", "tls", "aes-128-gcm"),
@@ -1785,7 +1838,7 @@ mod tests {
                         .send()
                         .await
                         .ok()
-                        .and_then(|r| if r.status().is_success() { Some(r) } else { None });
+                        .filter(|r| r.status().is_success());
                     let fetched = match resp_text {
                         Some(r) => r.text().await.unwrap_or_default(),
                         None => String::new(),
@@ -2088,8 +2141,7 @@ mod tests {
         assert!(!rt.is_self_signed);
 
         // Validate against REAL shoes binary if present
-        let shoes_bin = std::path::PathBuf::from("shoes/target/debug/shoes.exe");
-        if shoes_bin.exists() {
+        if let Some(shoes_bin) = find_test_shoes_bin() {
             let yp = tmp.path().join("ip_ssl.yaml");
             std::fs::write(&yp, &yaml)?;
             let out = std::process::Command::new(&shoes_bin).arg("check").arg(&yp).output()?;
@@ -2107,10 +2159,9 @@ mod tests {
     #[tokio::test]
     async fn domain_acme_real_shoes_e2e_and_alpn_standby() -> anyhow::Result<()> {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let shoes_bin = std::path::PathBuf::from("shoes/target/debug/shoes.exe");
-        if !shoes_bin.exists() {
+        let Some(shoes_bin) = find_test_shoes_bin() else {
             return Ok(());
-        }
+        };
 
         let tmp = tempfile::tempdir()?;
         let db = Database::open(&tmp.path().join("panel.db"), tmp.path())?;
@@ -2837,7 +2888,7 @@ mod tests {
         assert_eq!(inner_vl["h2mux"]["padding"], true);
 
         let clash_vl: serde_yaml::Value = serde_yaml::from_str(
-            &sub_gen::generate_subscription_with_certs(&[vless_mux.clone()], &db.list_certificates()?, "*", "127.0.0.1", sub_gen::SubFormat::ClashYaml).body,
+            &sub_gen::generate_subscription_with_certs(std::slice::from_ref(&vless_mux), &db.list_certificates()?, "*", "127.0.0.1", sub_gen::SubFormat::ClashYaml).body,
         )?;
         assert_eq!(clash_vl["proxies"][0]["smux"]["enabled"], true);
         assert_eq!(clash_vl["proxies"][0]["smux"]["protocol"], "h2mux");
@@ -2871,7 +2922,7 @@ mod tests {
             "clients": [{"name": "u", "password": "mux-secret-password"}]
         }))?;
         let clash_tj: serde_yaml::Value = serde_yaml::from_str(
-            &sub_gen::generate_subscription_with_certs(&[trojan_max.clone()], &db.list_certificates()?, "*", "127.0.0.1", sub_gen::SubFormat::ClashYaml).body,
+            &sub_gen::generate_subscription_with_certs(std::slice::from_ref(&trojan_max), &db.list_certificates()?, "*", "127.0.0.1", sub_gen::SubFormat::ClashYaml).body,
         )?;
         assert_eq!(clash_tj["proxies"][0]["smux"]["max-streams"], 16);
         assert!(clash_tj["proxies"][0]["smux"].get("max-connections").is_none());
@@ -2939,10 +2990,9 @@ mod tests {
             remark: String::new(),
         };
 
-        let shoes_bin = std::path::PathBuf::from("shoes/target/debug/shoes.exe");
-        if !shoes_bin.exists() {
+        let Some(shoes_bin) = find_test_shoes_bin() else {
             return Ok(());
-        }
+        };
 
         // Reserve free loopback ports for live shoes server, shoes client SOCKS5, and echo target
         let free_port = || -> anyhow::Result<u16> {
@@ -4160,7 +4210,7 @@ mod tests {
 
         let certs = db.list_certificates()?;
         let clash_yaml = sub_gen::generate_subscription_with_certs(
-            &[ib_sudoku.clone()],
+            std::slice::from_ref(&ib_sudoku),
             &certs,
             "*",
             "example.com",
@@ -4173,7 +4223,7 @@ mod tests {
         );
         let sb_json: serde_json::Value = serde_json::from_str(
             &sub_gen::generate_subscription_with_certs(
-                &[ib_sudoku.clone()],
+                std::slice::from_ref(&ib_sudoku),
                 &certs,
                 "*",
                 "example.com",
@@ -4567,7 +4617,7 @@ mod tests {
             &[],
             &[],
             &[],
-            &[ib_wg.clone()],
+            std::slice::from_ref(&ib_wg),
         )?;
         let docs: Vec<serde_yaml::Value> = serde_yaml::from_str(&yaml)?;
         let wg_doc = docs
@@ -4607,7 +4657,7 @@ mod tests {
         assert!(share1.shoes_client_yaml.contains("vpn.example.com:51820"));
 
         let clash_yaml = sub_gen::generate_subscription_with_certs(
-            &[ib_wg.clone()],
+            std::slice::from_ref(&ib_wg),
             &[],
             "*",
             "vpn.example.com",
@@ -4620,7 +4670,7 @@ mod tests {
 
         let sb_json: serde_json::Value = serde_json::from_str(
             &sub_gen::generate_subscription_with_certs(
-                &[ib_wg.clone()],
+                std::slice::from_ref(&ib_wg),
                 &[],
                 "*",
                 "vpn.example.com",
@@ -4637,7 +4687,7 @@ mod tests {
         assert_eq!(wg_outbounds.len(), 2);
 
         let v2ray_b64 = sub_gen::generate_subscription_with_certs(
-            &[ib_wg.clone()],
+            std::slice::from_ref(&ib_wg),
             &[],
             "*",
             "vpn.example.com",
@@ -4875,7 +4925,7 @@ mod tests {
 
         // 1. Streaming preset + custom rules (Clash YAML)
         let clash_streaming = sub_gen::generate_subscription_with_options(
-            &[ib.clone()],
+            std::slice::from_ref(&ib),
             &[],
             "*",
             "node.example.com",
@@ -4914,7 +4964,7 @@ mod tests {
 
         // 2. Streaming preset + custom rules (sing-box JSON)
         let sb_streaming = sub_gen::generate_subscription_with_options(
-            &[ib.clone()],
+            std::slice::from_ref(&ib),
             &[],
             "*",
             "node.example.com",
@@ -4933,12 +4983,19 @@ mod tests {
         assert!(out_tags.contains(&"netflix"));
         assert!(out_tags.contains(&"youtube"));
         assert!(out_tags.contains(&"telegram"));
-        assert!(out_tags.contains(&"block"));
+        assert!(
+            !out_tags.contains(&"block"),
+            "sing-box 1.11+/1.12+ must use route action 'reject' instead of deprecated 'block' outbound"
+        );
         let sb_rules = sb_json["route"]["rules"].as_array().unwrap();
         assert_eq!(sb_rules[0]["domain_suffix"], serde_json::json!(["corp.example.internal"]));
         assert_eq!(sb_rules[0]["outbound"], "direct");
         assert_eq!(sb_rules[1]["domain_keyword"], serde_json::json!(["myai"]));
         assert_eq!(sb_rules[1]["outbound"], "ai");
+        assert!(
+            sb_rules.iter().any(|r| r["action"] == "reject"),
+            "adblock rule should use modern sing-box action 'reject'"
+        );
         let rule_sets = sb_json["route"]["rule_set"].as_array().unwrap();
         assert_eq!(rule_sets.len(), 2);
 
@@ -4948,7 +5005,7 @@ mod tests {
             ..Default::default()
         };
         let clash_gd = sub_gen::generate_subscription_with_options(
-            &[ib.clone()],
+            std::slice::from_ref(&ib),
             &[],
             "*",
             "node.example.com",

@@ -21,7 +21,7 @@ pub fn generate_totp_secret() -> String {
 }
 
 pub fn encode_base32(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity((bytes.len() * 8 + 4) / 5);
+    let mut out = String::with_capacity((bytes.len() * 8).div_ceil(5));
     let mut buffer: u32 = 0;
     let mut bits_left: u8 = 0;
     for &b in bytes {

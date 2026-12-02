@@ -37,7 +37,7 @@
           </template>
 
           <template v-else-if="column.key === 'cert_type'">
-            <a-tag v-if="record.cert_type === 'acme'" color="green">ACME 域名</a-tag>
+            <a-tag v-if="record.cert_type === 'acme'" color="green">{{ t('certs.typeAcmeDomain') }}</a-tag>
             <a-tag v-else-if="record.cert_type === 'acme_ip'" color="cyan">IP ACME</a-tag>
             <a-tag v-else color="blue">FILES</a-tag>
           </template>
@@ -47,7 +47,7 @@
               <a-tag :color="statusColor(record.runtime?.status)">
                 {{ statusLabel(record.runtime?.status) }}
               </a-tag>
-              <span v-if="record.runtime?.status === 'issued' && record.runtime?.hours_left != null" style="margin-left: 4px">
+              <span v-if="record.runtime?.status === 'issued' && record.runtime?.hours_left != null" style="margin-inline-start: 4px">
                 <template v-if="record.runtime.days_left >= 2">
                   {{ t('certs.daysLeft', { days: record.runtime.days_left }) }}
                 </template>
@@ -55,11 +55,11 @@
                   {{ t('certs.hoursLeft', { hours: Math.max(0, record.runtime.hours_left) }) }}
                 </template>
               </span>
-              <div v-if="record.runtime?.issuer" style="font-size: 11px; opacity: 0.75; margin-top: 2px">
+              <div v-if="record.runtime?.issuer" class="panel-muted" style="font-size: 11px; margin-top: 2px">
                 CA: {{ record.runtime.issuer }}
-                <a-tag v-if="record.runtime.is_self_signed" size="small" style="margin-left: 4px">Self-Signed</a-tag>
+                <a-tag v-if="record.runtime.is_self_signed" size="small" style="margin-inline-start: 4px">Self-Signed</a-tag>
               </div>
-              <div v-else-if="record.runtime?.message" style="font-size: 11px; opacity: 0.72; margin-top: 2px">
+              <div v-else-if="record.runtime?.message" class="panel-muted" style="font-size: 11px; margin-top: 2px">
                 {{ record.runtime.message }}
               </div>
             </div>
@@ -281,6 +281,7 @@ import { computed, onMounted, reactive, ref } from 'vue';
 import { message, Modal } from 'ant-design-vue';
 import { useI18n } from 'vue-i18n';
 import { api } from '../api';
+import { buildPanelRedirectUrl } from '../utils';
 
 const { t } = useI18n();
 const loading = ref(false);
@@ -526,15 +527,10 @@ async function handleApplyPanelHttps(rec) {
         okText: t('settings.restartPanel'),
         onOk: async () => {
           const r = await api.restartPanel();
-          const scheme = r?.target_scheme || 'https';
-          const port = r?.target_port || window.location.port;
-          const bp = r?.target_base_path || window.__SHOES_BASE__ || '/';
-          const suffix = bp === '/' ? '/' : `${bp.replace(/\/+$/, '')}/`;
-          const host = window.location.hostname;
-          const hostFmt = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+          const targetUrl = buildPanelRedirectUrl({ target_scheme: 'https', ...(r || {}) });
           message.loading(t('settings.restartingPanel'), 4);
           setTimeout(() => {
-            window.location.href = `${scheme}://${hostFmt}:${port}${suffix}`;
+            window.location.href = targetUrl;
           }, 3500);
         },
       });
@@ -550,7 +546,7 @@ async function handleApplyPanelHttps(rec) {
 async function handleDelete(rec) {
   try {
     await api.deleteCert(rec.id);
-    message.success('Deleted');
+    message.success(t('app.deleted'));
     await loadCerts();
   } catch (e) {
     message.error(e.message);

@@ -28,5 +28,8 @@ ENV RUST_LOG=shoes_panel=info
 
 EXPOSE 54321
 
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${PANEL_PORT:-54321}/health" >/dev/null || exit 1
+
 ENTRYPOINT ["/usr/local/bin/shoes-panel"]
 CMD ["serve", "--data-dir", "/etc/shoes-panel"]

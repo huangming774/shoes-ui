@@ -1453,6 +1453,14 @@ pub fn spawn_cert_maintenance_loop(state: Arc<AppState>) {
                                         "Auto-renewal failed for IP SSL certificate '{}': {e}",
                                         cert.name
                                     );
+                                    if let Some(s) = &settings {
+                                        let msg = format!(
+                                            "⚠️ <b>IP SSL 证书自动续期失败</b>\n证书：<code>{}</code>\n原因：<code>{}</code>",
+                                            cert.name.replace('<', "&lt;").replace('>', "&gt;"),
+                                            e.to_string().replace('<', "&lt;").replace('>', "&gt;")
+                                        );
+                                        let _ = state.telegram.broadcast_admin_html(s, &msg).await;
+                                    }
                                 }
                             }
                         }

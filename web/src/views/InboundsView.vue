@@ -16,16 +16,21 @@
           <a-button @click="loadData">↻ {{ t('app.refresh') }}</a-button>
           <a-tag
             :color="currentShareHost === '127.0.0.1' ? 'error' : 'geekblue'"
-            style="cursor: pointer; padding: 4px 10px; font-size: 12px"
+            class="panel-clickable"
+            role="button"
+            tabindex="0"
+            style="padding: 4px 10px; font-size: 12px"
             @click="openHostModal"
+            @keydown.enter.prevent="openHostModal"
+            @keydown.space.prevent="openHostModal"
           >
-            🌐 节点地址: <b>{{ currentShareHost }}</b> ✎
+            {{ t('inbounds.nodeHostLabel') }}: <b>{{ currentShareHost }}</b> ✎
           </a-tag>
         </a-space>
 
         <a-space wrap>
-          <a-select v-model:value="protoFilter" style="width: 150px" allow-clear placeholder="All Protocols">
-            <a-select-option value="">All Protocols</a-select-option>
+          <a-select v-model:value="protoFilter" style="width: 150px" allow-clear :placeholder="t('inbounds.allProtocols')">
+            <a-select-option value="">{{ t('inbounds.allProtocols') }}</a-select-option>
             <a-select-option v-for="p in protocolsPresent" :key="p" :value="p">
               {{ p.toUpperCase() }}
             </a-select-option>
@@ -44,7 +49,7 @@
     <a-card
       v-if="selectedRowKeys.length > 0"
       size="small"
-      style="margin-bottom: 12px; border-color: #1677ff"
+      style="margin-block-end: 12px; border-color: var(--panel-accent)"
     >
       <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px">
         <a-space wrap>
@@ -176,10 +181,10 @@
           </template>
 
           <template v-else-if="column.key === 'traffic'">
-            <div style="font-size: 12px">
-              <span style="color: #1677ff">↑ {{ formatBytes(record.up_bytes) }}</span>
-              <span style="margin: 0 4px; opacity: 0.4">/</span>
-              <span style="color: #52c41a">↓ {{ formatBytes(record.down_bytes) }}</span>
+            <div class="panel-tabular" style="font-size: 12px">
+              <span class="panel-accent-text">↑ {{ formatBytes(record.up_bytes) }}</span>
+              <span class="panel-muted" style="margin-inline: 4px">/</span>
+              <span class="panel-success-text">↓ {{ formatBytes(record.down_bytes) }}</span>
             </div>
             <div v-if="record.total_quota_bytes > 0" style="margin-top: 2px">
               <a-progress
@@ -187,11 +192,11 @@
                 size="small"
                 :status="quotaPct(record) >= 100 ? 'exception' : 'active'"
               />
-              <div style="font-size: 11px; opacity: 0.65">
+              <div class="panel-muted panel-tabular" style="font-size: 11px">
                 {{ formatBytes(record.up_bytes + record.down_bytes) }} / {{ formatBytes(record.total_quota_bytes) }}
               </div>
             </div>
-            <div v-else style="font-size: 11px; opacity: 0.55">
+            <div v-else class="panel-muted panel-tabular" style="font-size: 11px">
               Σ {{ formatBytes(record.up_bytes + record.down_bytes) }} ({{ t('inbounds.unlimited') }})
             </div>
           </template>
@@ -304,9 +309,28 @@
                   <a-badge :status="client.enable ? 'success' : 'default'" :text="client.enable ? 'ON' : 'OFF'" />
                 </template>
                 <template v-else-if="column.key === 'credential'">
-                  <code style="font-size: 12px; cursor: pointer" @click="copyCred(record, client)">
-                    {{ formatCred(record, client) }} 📋
+                  <code
+                    class="panel-clickable"
+                    role="button"
+                    tabindex="0"
+                    style="font-size: 12px"
+                    @click="copyCred(record, client)"
+                    @keydown.enter.prevent="copyCred(record, client)"
+                    @keydown.space.prevent="copyCred(record, client)"
+                  >
+                    {{ formatCred(record, client) }}
                   </code>
+                </template>
+                <template v-else-if="column.key === 'limits'">
+                  <a-space :size="4" wrap>
+                    <a-tag v-if="client.total_quota_bytes > 0" color="blue">
+                      {{ formatBytes(client.total_quota_bytes) }}
+                    </a-tag>
+                    <a-tag v-if="client.expiry_time > 0" :color="client.expiry_time <= Date.now() ? 'error' : 'processing'">
+                      {{ client.expiry_time <= Date.now() ? t('inbounds.expired') : formatDate(client.expiry_time) }}
+                    </a-tag>
+                    <span v-if="!client.total_quota_bytes && !client.expiry_time" class="panel-muted">—</span>
+                  </a-space>
                 </template>
                 <template v-else-if="column.key === 'sub_id'">
                   <a-tag color="geekblue">{{ client.sub_id || 'default' }}</a-tag>
@@ -314,7 +338,7 @@
                 <template v-else-if="column.key === 'actions'">
                   <a-space :size="6">
                     <a-button size="small" type="link" @click="openSingleClientShare(record, index)">
-                      QR / Link
+                      {{ t('inbounds.shareBtn') }}
                     </a-button>
                     <a-button size="small" type="link" @click="openEditClient(record, client)">
                       {{ t('app.edit') }}
@@ -552,13 +576,13 @@
     </a-modal>
 
     <!-- Quick Public Host Edit Modal -->
-    <a-modal v-model:open="hostModalOpen" title="修改分享链接与订阅的公网 IP / 域名" @ok="savePublicHost">
+    <a-modal v-model:open="hostModalOpen" :title="t('inbounds.publicHostModalTitle')" @ok="savePublicHost">
       <a-form layout="vertical">
         <a-form-item
-          label="服务器公网 IP 或域名 (不含端口)"
-          extra="小火箭二维码、vless:// 链接和 Clash 订阅中的 server 地址均使用此值。切勿填写 127.0.0.1 或 0.0.0.0。"
+          :label="t('inbounds.publicHostLabel')"
+          :extra="t('inbounds.publicHostExtra')"
         >
-          <a-input v-model:value="editingPublicHost" placeholder="例如 203.0.113.88 或 node.example.com" />
+          <a-input v-model:value="editingPublicHost" placeholder="203.0.113.88 / node.example.com" />
         </a-form-item>
       </a-form>
     </a-modal>
@@ -648,21 +672,52 @@ const importPreviewColumns = computed(() => [
 
 const columns = computed(() => [
   { title: t('app.enable'), key: 'enable', width: 70 },
-  { title: t('app.remark'), key: 'remark', width: 190 },
-  { title: t('inbounds.protocol'), key: 'protocol', width: 120 },
-  { title: t('inbounds.port'), key: 'port', width: 90 },
+  {
+    title: t('app.remark'),
+    key: 'remark',
+    width: 190,
+    sorter: (a, b) => (a.remark || '').localeCompare(b.remark || ''),
+  },
+  {
+    title: t('inbounds.protocol'),
+    key: 'protocol',
+    width: 120,
+    sorter: (a, b) => (a.protocol || '').localeCompare(b.protocol || ''),
+  },
+  {
+    title: t('inbounds.port'),
+    key: 'port',
+    width: 90,
+    sorter: (a, b) => (a.port || 0) - (b.port || 0),
+  },
   { title: t('inbounds.transport'), key: 'transport', width: 190 },
-  { title: t('inbounds.traffic'), key: 'traffic', width: 210 },
-  { title: t('inbounds.online'), key: 'online', width: 80 },
-  { title: t('inbounds.expiry'), key: 'expiry', width: 120 },
+  {
+    title: t('inbounds.traffic'),
+    key: 'traffic',
+    width: 210,
+    sorter: (a, b) => (a.up_bytes + a.down_bytes) - (b.up_bytes + b.down_bytes),
+  },
+  {
+    title: t('inbounds.online'),
+    key: 'online',
+    width: 80,
+    sorter: (a, b) => (a.active_connections || 0) - (b.active_connections || 0),
+  },
+  {
+    title: t('inbounds.expiry'),
+    key: 'expiry',
+    width: 120,
+    sorter: (a, b) => (a.expiry_time || 0) - (b.expiry_time || 0),
+  },
   { title: t('app.actions'), key: 'actions', width: 220, fixed: 'right' },
 ]);
 
 const clientColumns = computed(() => [
   { title: t('app.status'), key: 'enable', width: 90 },
-  { title: t('inbounds.clientName'), dataIndex: 'name', key: 'name', width: 160 },
-  { title: 'Credential', key: 'credential' },
-  { title: 'subId', key: 'sub_id', width: 120 },
+  { title: t('inbounds.clientName'), dataIndex: 'name', key: 'name', width: 150 },
+  { title: t('inbounds.credential'), key: 'credential' },
+  { title: `${t('inbounds.quotaGb')} / ${t('inbounds.expiry')}`, key: 'limits', width: 190 },
+  { title: 'subId', key: 'sub_id', width: 110 },
   { title: t('app.actions'), key: 'actions', width: 200 },
 ]);
 

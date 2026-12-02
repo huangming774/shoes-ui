@@ -289,7 +289,24 @@ impl ShoesProcessManager {
         if let Some(child) = guard.as_mut() {
             let pid = child.id().unwrap_or(0);
             if child.try_wait()?.is_none() {
-                child.kill().await?;
+                #[cfg(unix)]
+                if pid > 0 {
+                    let _ = tokio::process::Command::new("kill")
+                        .args(["-TERM", &pid.to_string()])
+                        .status()
+                        .await;
+                    let deadline = tokio::time::Instant::now()
+                        + std::time::Duration::from_millis(2500);
+                    while tokio::time::Instant::now() < deadline {
+                        if child.try_wait()?.is_some() {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                }
+                if child.try_wait()?.is_none() {
+                    child.kill().await?;
+                }
             }
             *guard = None;
             Self::push_log(&self.logs, "panel", format!("Stopped shoes (PID {pid})"));
@@ -416,28 +433,42 @@ impl ShoesProcessManager {
 
     fn spawn_watchdog(mgr: Arc<Self>) {
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(4));
+            let mut consecutive_failures: u32 = 0;
             loop {
-                interval.tick().await;
+                let wait_secs = if consecutive_failures == 0 {
+                    4
+                } else {
+                    (4u64.saturating_mul(1u64 << consecutive_failures.min(4))).min(60)
+                };
+                tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
                 let _operation = mgr.operation.lock().await;
                 if !mgr.desired_running.load(Ordering::SeqCst) {
+                    consecutive_failures = 0;
                     continue;
                 }
-                if mgr.current_pid().await.is_none() {
-                    let settings = match mgr.db.get_settings() {
-                        Ok(s) => s,
-                        Err(_) => continue,
-                    };
-                    if !PathBuf::from(settings.shoes_bin_path.trim()).exists() {
-                        continue;
-                    }
-                    Self::push_log(
-                        &mgr.logs,
-                        "panel",
-                        "Watchdog detected shoes is not running; attempting automatic restart..."
-                            .to_string(),
-                    );
-                    if let Err(e) = mgr.start_locked("restart").await {
+                if mgr.current_pid().await.is_some() {
+                    consecutive_failures = 0;
+                    continue;
+                }
+                let settings = match mgr.db.get_settings() {
+                    Ok(s) => s,
+                    Err(_) => continue,
+                };
+                if !PathBuf::from(settings.shoes_bin_path.trim()).exists() {
+                    continue;
+                }
+                Self::push_log(
+                    &mgr.logs,
+                    "panel",
+                    format!(
+                        "Watchdog detected shoes is not running; attempting automatic restart (attempt #{})...",
+                        consecutive_failures + 1
+                    ),
+                );
+                match mgr.start_locked("restart").await {
+                    Ok(_) => consecutive_failures = 0,
+                    Err(e) => {
+                        consecutive_failures = consecutive_failures.saturating_add(1);
                         *mgr.last_error.lock() = Some(e.to_string());
                     }
                 }

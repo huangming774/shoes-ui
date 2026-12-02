@@ -1,9 +1,10 @@
 <template>
   <a-config-provider
-    :locale="currentLocaleMeta.antd"
+    :locale="currentAntdLocale"
     :direction="currentLocaleMeta.dir"
     :theme="panelTheme"
   >
+    <a v-if="authenticated" class="panel-skip-link" href="#panel-main">{{ t('app.navigation') }}</a>
     <div v-if="!ready" class="panel-startup" role="status" :aria-label="t('app.loading')">
       <a-spin size="large" />
     </div>
@@ -69,13 +70,11 @@
               <a-select
                 :value="locale"
                 class="panel-language"
-                size="small"
-                style="min-width: 118px"
-                aria-label="Language"
+                :aria-label="t('app.language')"
                 @change="(val) => setLocale(val)"
               >
                 <a-select-option v-for="item in SUPPORTED_LOCALES" :key="item.code" :value="item.code">
-                  🌐 {{ item.label }}
+                  {{ item.label }}
                 </a-select-option>
               </a-select>
               <a-button
@@ -101,17 +100,17 @@
           </div>
         </header>
 
-        <main class="panel-content" aria-labelledby="panel-title">
+        <main id="panel-main" class="panel-content" aria-labelledby="panel-title">
           <a-alert
             v-if="defaultCredentials && currentKey !== 'settings'"
             type="warning"
             show-icon
             closable
             :message="t('settings.defaultCredWarn')"
-            style="margin-bottom: 14px"
+            style="margin-block-end: 14px"
           >
             <template #action>
-              <a-button size="small" type="primary" danger @click="selectedKeys = ['settings']">
+              <a-button size="small" type="primary" danger @click="navigateTo('settings')">
                 {{ t('settings.changeNow') }}
               </a-button>
             </template>
@@ -131,7 +130,7 @@
             <InboundsView v-else-if="currentKey === 'inbounds'" />
             <ClusterView
               v-else-if="currentKey === 'cluster'"
-              @navigate="(k) => (selectedKeys = [k])"
+              @navigate="navigateTo"
             />
             <SubscriptionsView v-else-if="currentKey === 'subscriptions'" />
             <CertsView v-else-if="currentKey === 'certificates'" />
@@ -140,7 +139,7 @@
             <SettingsView
               v-else-if="currentKey === 'settings'"
               @logged-out="endSession"
-              @navigate="(k) => (selectedKeys = [k])"
+              @navigate="navigateTo"
             />
           </div>
         </main>
@@ -149,7 +148,7 @@
       <a-drawer
         v-if="mobile"
         v-model:open="navigationOpen"
-        placement="left"
+        :placement="currentLocaleMeta.dir === 'rtl' ? 'right' : 'left'"
         width="min(19rem, calc(100vw - 2rem))"
         :title="t('app.title')"
         :body-style="{ padding: 'var(--panel-space-3)' }"
@@ -169,7 +168,7 @@
 </template>
 
 <script setup>
-import { computed, h, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, h, onMounted, onUnmounted, ref, watch } from 'vue';
 import { theme } from 'ant-design-vue';
 import {
   DashboardOutlined,
@@ -190,17 +189,39 @@ import {
 } from '@ant-design/icons-vue';
 import { useI18n } from 'vue-i18n';
 import { api, onUnauthorized } from './api';
-import { getLocaleMeta, setLocale, SUPPORTED_LOCALES } from './i18n';
+import {
+  applyDocumentLocale,
+  currentAntdLocale,
+  getLocaleMeta,
+  setLocale,
+  SUPPORTED_LOCALES,
+} from './i18n';
 
-import LoginView from './views/LoginView.vue';
-import DashboardView from './views/DashboardView.vue';
-import InboundsView from './views/InboundsView.vue';
-import ClusterView from './views/ClusterView.vue';
-import SubscriptionsView from './views/SubscriptionsView.vue';
-import CertsView from './views/CertsView.vue';
-import RoutingView from './views/RoutingView.vue';
-import ConnectionsView from './views/ConnectionsView.vue';
-import SettingsView from './views/SettingsView.vue';
+const LoginView = defineAsyncComponent(() => import('./views/LoginView.vue'));
+const DashboardView = defineAsyncComponent(() => import('./views/DashboardView.vue'));
+const InboundsView = defineAsyncComponent(() => import('./views/InboundsView.vue'));
+const ClusterView = defineAsyncComponent(() => import('./views/ClusterView.vue'));
+const SubscriptionsView = defineAsyncComponent(() => import('./views/SubscriptionsView.vue'));
+const CertsView = defineAsyncComponent(() => import('./views/CertsView.vue'));
+const RoutingView = defineAsyncComponent(() => import('./views/RoutingView.vue'));
+const ConnectionsView = defineAsyncComponent(() => import('./views/ConnectionsView.vue'));
+const SettingsView = defineAsyncComponent(() => import('./views/SettingsView.vue'));
+
+const VALID_VIEWS = [
+  'dashboard',
+  'inbounds',
+  'cluster',
+  'subscriptions',
+  'certificates',
+  'routing',
+  'connections',
+  'settings',
+];
+
+function readHashView() {
+  const hKey = (window.location.hash || '').replace(/^#\/?/, '').trim();
+  return VALID_VIEWS.includes(hKey) ? hKey : 'dashboard';
+}
 
 const { t, locale } = useI18n();
 const currentLocaleMeta = computed(() => getLocaleMeta(locale.value));
@@ -213,7 +234,7 @@ const collapsed = ref(false);
 const compactViewport = window.matchMedia('(max-width: 48rem)');
 const mobile = ref(compactViewport.matches);
 const navigationOpen = ref(false);
-const selectedKeys = ref(['dashboard']);
+const selectedKeys = ref([readHashView()]);
 const isDark = ref(localStorage.getItem('shoes_panel_theme') !== 'light');
 
 const statusData = ref(null);
@@ -235,14 +256,34 @@ const panelTheme = computed(() => ({
     colorBorderSecondary: isDark.value ? '#2a3748' : '#e4eaf2',
     borderRadius: 10,
     borderRadiusLG: 16,
-    motionDurationFast: 'var(--panel-motion-fast)',
-    motionDurationMid: 'var(--panel-motion-mid)',
-    motionDurationSlow: 'var(--panel-motion-view)',
+    motionDurationFast: '0.12s',
+    motionDurationMid: '0.18s',
+    motionDurationSlow: '0.22s',
   },
 }));
 
 const currentKey = computed(() => selectedKeys.value[0] || 'dashboard');
 const currentTitle = computed(() => t(`menu.${currentKey.value}`));
+
+function navigateTo(key) {
+  if (VALID_VIEWS.includes(key)) {
+    selectedKeys.value = [key];
+  }
+}
+
+watch(currentKey, (key) => {
+  const targetHash = `#${key}`;
+  if (window.location.hash !== targetHash) {
+    window.history.pushState(null, '', targetHash);
+  }
+});
+
+function onHashChange() {
+  const next = readHashView();
+  if (currentKey.value !== next) {
+    selectedKeys.value = [next];
+  }
+}
 
 const menuItems = computed(() => [
   { key: 'dashboard', icon: () => h(DashboardOutlined), label: t('menu.dashboard') },
@@ -260,7 +301,7 @@ watch(isDark, (dark) => {
 }, { immediate: true });
 
 watch(locale, (language) => {
-  document.documentElement.lang = language === 'zh' ? 'zh-CN' : 'en';
+  applyDocumentLocale(language);
 }, { immediate: true });
 
 function toggleTheme() {
@@ -269,7 +310,7 @@ function toggleTheme() {
 }
 
 async function pollStatus() {
-  if (!authenticated.value) return;
+  if (!authenticated.value || document.hidden) return;
   const request = ++statusRequest;
   const currentSession = session;
   try {
@@ -281,6 +322,12 @@ async function pollStatus() {
     }
   } catch (error) {
     if (currentSession === session && request === statusRequest) statusError.value = error.message;
+  }
+}
+
+function onVisibilityChange() {
+  if (!document.hidden && authenticated.value) {
+    pollStatus();
   }
 }
 
@@ -297,12 +344,12 @@ function onLoggedIn(payload) {
 
 async function doLogout() {
   await api.logout().catch(() => {});
-  localStorage.removeItem('shoes_panel_token');
   endSession();
 }
 
 function endSession() {
   session += 1;
+  localStorage.removeItem('shoes_panel_token');
   authenticated.value = false;
   statusData.value = null;
   statusError.value = '';
@@ -317,6 +364,8 @@ function updateViewport(event) {
 let timer = null;
 onMounted(async () => {
   compactViewport.addEventListener('change', updateViewport);
+  window.addEventListener('hashchange', onHashChange);
+  document.addEventListener('visibilitychange', onVisibilityChange);
   onUnauthorized(endSession);
   try {
     const me = await api.me();
@@ -334,5 +383,7 @@ onMounted(async () => {
 onUnmounted(() => {
   if (timer) clearInterval(timer);
   compactViewport.removeEventListener('change', updateViewport);
+  window.removeEventListener('hashchange', onHashChange);
+  document.removeEventListener('visibilitychange', onVisibilityChange);
 });
 </script>

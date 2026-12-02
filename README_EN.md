@@ -6,6 +6,7 @@
 *Single-Binary Rust Backend · Embedded Vue 3 + Ant Design Vue 10-Language SPA (with RTL) · Zero-Patch Hot Reload*
 
 [![Release](https://img.shields.io/github/v/release/huangming774/shoes-ui?logo=github)](https://github.com/huangming774/shoes-ui/releases)
+[![CI](https://github.com/huangming774/shoes-ui/actions/workflows/ci.yml/badge.svg)](https://github.com/huangming774/shoes-ui/actions/workflows/ci.yml)
 [![Build & Release](https://github.com/huangming774/shoes-ui/actions/workflows/release.yml/badge.svg)](https://github.com/huangming774/shoes-ui/actions/workflows/release.yml)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](./LICENSE)
 [![Rust](https://img.shields.io/badge/Backend-Rust%20%2B%20Axum-orange.svg)](https://www.rust-lang.org/)
@@ -36,7 +37,7 @@
 | :---: | :---: |
 | ![Routing Rules Preview](./docs/screenshots/rules.png) | ![DNS and Hosts Preview](./docs/screenshots/dns.png) |
 
-| Core Global Limits, QUIC Memory Tuning, Built-in NTP & Online Upgrade | Login (Bilingual & Dark/Light Mode) |
+| Core Global Limits, QUIC Memory Tuning, Built-in NTP & Online Upgrade | Login (10 Languages, 2FA & Dark/Light Mode) |
 | :---: | :---: |
 | ![Settings Global Limits & NTP Preview](./docs/screenshots/settings.png) | ![Login Preview](./docs/screenshots/login.png) |
 
@@ -44,7 +45,7 @@
 
 ## Key Features
 
-- **Zero-Modification Upstream `shoes` Integration**: Validates every candidate YAML with `shoes check` before atomic replacement (rolling back DB changes on validation failure) and triggers zero-downtime hot reload (`SIGHUP` on Unix).
+- **Zero-Modification Upstream `shoes` Integration**: Validates every candidate YAML with `shoes check` before writing in-place (preserving inode for file watchers, rolling back DB changes on validation failure) and triggers hot reload (`SIGHUP` on Unix).
 - **Two-Layer `Inbound -> Clients` Model, Single-Port 443 Multi-SNI Mux, Batch Ops & 3x-ui Migration**:
   - Dedicated port per client (`1 Client = 1 Port`) for single-credential protocols (VLESS, VMess, Trojan, Shadowsocks, Hysteria2, TUIC v5, Snell, SOCKS5, HTTP, Mixed) with accurate per-inbound traffic accounting, quotas, expiration dates, monthly auto-reset, and **1-click Dedicated-Port Client Cloning (`+Port`)**.
   - Native multi-user support on a single port for **AnyTLS**, **NaiveProxy**, and **WireGuard Server (Multi-Peer VPN Gateway)**, plus credential-free **PortForward** TCP relays.
@@ -77,8 +78,8 @@
 - **Dashboard Observability, Traffic Accounting & Quota Enforcement**:
   - **Last-2-Minute Live Charts**: Host CPU/memory utilization and NIC throughput.
   - **Network Health (Linux `/proc`)**: Clearly scoped to either the **Shoes process** (FDs used / soft limit, e.g. `8,200 / 1,048,576`) or **Host** (active TCP congestion control algorithm plus ~1-minute deltas for `ListenOverflows`, TCP `RetransSegs`, and UDP `RcvbufErrors` / `SndbufErrors`).
-  - **Shoes Core 24-Hour History**: Minute-level aggregated **Core CPU, resident memory (RSS), active connections, and proxy throughput** persisted in SQLite, with **core start / restart / config reload** events marked as dashed vertical lines and a collapsible timeline list.
-  - **30-Day Daily Proxy Traffic & Quota Enforcement**: Polls `shoes` Clash Controller API (`/connections`) every second to persist byte deltas and daily totals to SQLite, automatically disabling expired or over-quota inbounds while terminating active connections.
+  - **Shoes Core 24-Hour History**: Minute-level aggregated **Core CPU, resident memory (RSS), active connections, and proxy throughput** persisted in SQLite/PostgreSQL, with **core start / restart / config reload** events marked as dashed vertical lines and a collapsible timeline list.
+  - **30-Day Daily Proxy Traffic & Quota Enforcement**: Polls `shoes` Clash Controller API (`/connections`) every second to persist byte deltas and daily totals to SQLite/PostgreSQL, automatically disabling expired or over-quota inbounds/clients while terminating active connections, and re-enabling quota-disabled inbounds on monthly reset.
 - **Certificate Center (with Free Public IP HTTPS) & Live Selector**:
   - Supports **Let's Encrypt free public IP certificates** (`shortlived` 6-day profile per RFC 8555 / RFC 8738 with automatic background renewal when `< 48h` remain), domain ACME auto-renewal (HTTP-01 / TLS-ALPN-01 with live ToS metadata sync), PEM uploads, self-signed certs, X.509 expiry inspection, in-use delete protection, and **1-click Panel HTTPS apply with zero-downtime hot reload**.
   - Manage `client_group` (`selector` / `url-test` / `round-robin`) with live Clash API node switching & latency probes.
@@ -125,7 +126,17 @@ docker run -d --name shoes-panel \
   ghcr.io/huangming774/shoes-ui:latest
 ```
 
-Default URL on first start: `http://<SERVER_IP>:54321/` (`admin` / `admin` — change immediately in **Panel Settings**).
+Or deploy via Docker Compose (with optional PostgreSQL 16 profile):
+
+```bash
+docker compose up -d
+# With bundled PostgreSQL 16:
+# docker compose --profile postgres up -d
+```
+
+- Exposes an unauthenticated `/health` endpoint (always reachable at root regardless of `panel_base_path`) for container/LB health checks.
+- Environment variables: `SHOES_PANEL_DATA`, `SHOES_PANEL_DB_URL` / `DATABASE_URL`, `PANEL_PORT` (seeds first-boot port only), `RUST_LOG`, `SHOES_LOG`.
+- Default URL on first start: `http://<SERVER_IP>:54321/` (`admin` / `admin` — change immediately in **Panel Settings**).
 
 ### Option 3: Prebuilt Release Binaries ([GitHub Releases](https://github.com/huangming774/shoes-ui/releases))
 
@@ -138,9 +149,11 @@ GitHub Actions automatically builds and publishes single-binary archives + `SHA2
 
 ### Option 4: Build from Source
 
+Prerequisites: Node.js 20+, Rust 1.87+, and the upstream [cfal/shoes](https://github.com/cfal/shoes/releases) binary.
+
 ```bash
-cd web && npm install && npm run build && cd ..
-cargo build --release
+cd web && npm ci && npm run check:i18n && npm run build && cd ..
+cargo build --release --locked
 ./target/release/shoes-panel serve --data-dir ./data --port 54321 --shoes-bin /usr/local/bin/shoes
 ```
 
@@ -155,9 +168,24 @@ shoes-panel db status --data-dir /etc/shoes-panel
 shoes-panel db use-postgres --url "postgres://user:pass@127.0.0.1:5432/shoesui" --migrate --data-dir /etc/shoes-panel
 shoes-panel db use-sqlite --migrate --data-dir /etc/shoes-panel
 
+# Serve with explicit PostgreSQL URL
+shoes-panel serve --db-url "postgres://user:pass@127.0.0.1:5432/shoesui" --data-dir /etc/shoes-panel
+
 # Emergency credential / 2FA recovery
 shoes-panel reset --random --disable-totp --data-dir /etc/shoes-panel
 shoes-panel totp [status|disable] --data-dir /etc/shoes-panel
+
+# Update port, base path, shoes binary path, or public host
+shoes-panel setting --port 54321 --base-path /secret --shoes-bin /usr/local/bin/shoes --data-dir /etc/shoes-panel
+
+# Panel HTTPS certificate management (Let's Encrypt IP SSL / self-signed / clear)
+shoes-panel cert ip --panel-https --data-dir /etc/shoes-panel
+shoes-panel cert self-signed --panel-https --data-dir /etc/shoes-panel
+shoes-panel cert clear --data-dir /etc/shoes-panel
+
+# Portable .db backup (includes embedded TLS/ACME cert assets) & restore
+shoes-panel backup --data-dir /etc/shoes-panel
+shoes-panel restore /etc/shoes-panel/backups/shoes-panel-xxx.db --data-dir /etc/shoes-panel
 ```
 
 ---

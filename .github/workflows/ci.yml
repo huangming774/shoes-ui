@@ -6,14 +6,36 @@ on:
   pull_request:
     branches: [ main ]
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
   check-and-test:
     runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: shoes_panel_test
+          POSTGRES_USER: shoes
+          POSTGRES_PASSWORD: shoes_test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U shoes -d shoes_panel_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
     steps:
       - uses: actions/checkout@v4
+
+      - name: Shell Script Syntax Check
+        run: bash -n install.sh
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -22,19 +44,45 @@ jobs:
           cache: 'npm'
           cache-dependency-path: web/package-lock.json
 
-      - name: Build Vue 3 Frontend
+      - name: Check i18n Parity & Build Vue 3 Frontend
         working-directory: web
         run: |
           npm ci
+          npm run check:i18n
           npm run build
+
+      - name: Install cfal/shoes for real config & E2E verification
+        run: |
+          set -euxo pipefail
+          mkdir -p /tmp/shoes-ci
+          curl -fsSL "https://github.com/cfal/shoes/releases/latest/download/shoes-x86_64-unknown-linux-musl.tar.gz" -o /tmp/shoes-ci/shoes.tar.gz
+          tar -xzf /tmp/shoes-ci/shoes.tar.gz -C /tmp/shoes-ci
+          sudo install -m 0755 "$(find /tmp/shoes-ci -type f -name shoes | head -n 1)" /usr/local/bin/shoes
+          /usr/local/bin/shoes -V
+          rm -rf /tmp/shoes-ci
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Run Unit Tests & Build
+      - name: Clippy Lint Gate
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Run Unit, Integration & Real shoes-check Tests
+        env:
+          SHOES_BIN: /usr/local/bin/shoes
+        run: cargo test --locked
+
+      - name: Run PostgreSQL Full Suite
+        env:
+          TEST_POSTGRES_URL: postgres://shoes:shoes_test_password@127.0.0.1:5432/shoes_panel_test?sslmode=disable
         run: |
-          cargo test --locked
-          cargo build --release --locked
+          cargo test --locked -- --ignored postgres_full_suite
+          cargo test --locked -- --ignored postgres_cli_duplicate_migration_preserves_live_pg
+
+      - name: Build Release Binary
+        run: cargo build --release --locked

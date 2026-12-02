@@ -110,12 +110,35 @@ pub fn parse_chat_ids(csv: &str) -> Vec<String> {
 }
 
 pub fn effective_tg_api_base(custom: &str) -> String {
+    validate_tg_api_base(custom).unwrap_or_else(|_| "https://api.telegram.org".to_string())
+}
+
+pub fn validate_tg_api_base(custom: &str) -> Result<String> {
     let trimmed = custom.trim().trim_end_matches('/');
     if trimmed.is_empty() {
-        "https://api.telegram.org".to_string()
-    } else {
-        trimmed.to_string()
+        return Ok("https://api.telegram.org".to_string());
     }
+    let mut parsed = url::Url::parse(trimmed)
+        .with_context(|| format!("Invalid Telegram API base URL '{trimmed}'"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(anyhow!("Telegram API base URL must use http:// or https://"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(anyhow!(
+            "Telegram API base URL must not contain embedded credentials"
+        ));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(anyhow!("Telegram API base URL must include a host"));
+    };
+    if crate::db::is_blocked_metadata_host(host) {
+        return Err(anyhow!(
+            "Telegram API base URL cannot target link-local or cloud metadata hosts"
+        ));
+    }
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    Ok(parsed.to_string().trim_end_matches('/').to_string())
 }
 
 fn esc_html(s: &str) -> String {
@@ -172,11 +195,13 @@ impl TelegramService {
         let ua = format!("shoes-panel/{}", env!("CARGO_PKG_VERSION"));
         let http = Client::builder()
             .timeout(Duration::from_secs(12))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(&ua)
             .build()
             .expect("failed to build Telegram HTTP client");
         let poll_http = Client::builder()
             .timeout(Duration::from_secs(22))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(&ua)
             .build()
             .expect("failed to build Telegram poll HTTP client");
@@ -307,9 +332,7 @@ impl TelegramService {
         let me_txt = me_resp.text().await.unwrap_or_default();
         let me_json: Value = serde_json::from_str(&me_txt).unwrap_or_else(|_| json!({}));
         if !me_status.is_success() || me_json.get("ok").and_then(Value::as_bool) != Some(true) {
-            let desc = me_json["description"]
-                .as_str()
-                .unwrap_or_else(|| me_txt.as_str());
+            let desc = me_json["description"].as_str().unwrap_or(me_txt.as_str());
             return Err(anyhow!("Telegram Bot Token validation failed: {desc}"));
         }
         let bot_username = me_json["result"]["username"]
@@ -648,7 +671,7 @@ impl TelegramService {
                         g.high_load_streak = g.high_load_streak.saturating_add(1);
                         let should_fire = g.high_load_streak >= 3
                             && g.high_load_alerted_at
-                                .map_or(true, |t| t.elapsed() >= RESOURCE_ALERT_COOLDOWN);
+                                .is_none_or(|t| t.elapsed() >= RESOURCE_ALERT_COOLDOWN);
                         if should_fire {
                             g.high_load_alerted_at = Some(Instant::now());
                             Some(true)
@@ -763,7 +786,7 @@ impl TelegramService {
                 let resp = match resp_res {
                     Ok(r) => r,
                     Err(e) => {
-                        tracing::debug!("Telegram getUpdates poll failed: {e}");
+                        tracing::debug!("Telegram getUpdates poll failed: {}", e.without_url());
                         let _ = tokio::time::timeout(
                             Duration::from_secs(5),
                             svc.wake_notify.notified(),
