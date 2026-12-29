@@ -3320,6 +3320,7 @@ mod tests {
     #[test]
     fn wireguard_conf_parser_keygen_and_yaml_schema() -> anyhow::Result<()> {
         let (priv_k, pub_k, psk) = crypto_util::generate_wireguard_keypair();
+        let (_, peer_pub_k, _) = crypto_util::generate_wireguard_keypair();
         assert_eq!(
             base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &priv_k)?.len(),
             32
@@ -3334,12 +3335,12 @@ mod tests {
         );
 
         let conf = format!(
-            "[Interface]\nPrivateKey = {priv_k}\nAddress = 172.16.0.2/32, 2606:4700:110:8a36:df92:102a:9602:fa18/128\nMTU = 1280\n\n[Peer]\nPublicKey = {pub_k}\nPresharedKey = {psk}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = engage.cloudflareclient.com:2408\nPersistentKeepalive = 25\n"
+            "[Interface]\nPrivateKey = {priv_k}\nAddress = 172.16.0.2/32, 2606:4700:110:8a36:df92:102a:9602:fa18/128\nMTU = 1280\n\n[Peer]\nPublicKey = {peer_pub_k}\nPresharedKey = {psk}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = engage.cloudflareclient.com:2408\nPersistentKeepalive = 25\n"
         );
         let parsed = ops_util::parse_wireguard_conf(&conf)?;
         assert_eq!(parsed.address, "engage.cloudflareclient.com:2408");
         assert_eq!(parsed.wg_private_key, priv_k);
-        assert_eq!(parsed.wg_public_key, pub_k);
+        assert_eq!(parsed.wg_public_key, peer_pub_k);
         assert_eq!(parsed.wg_preshared_key, psk);
         assert_eq!(parsed.wg_addresses.len(), 2);
         assert_eq!(parsed.wg_mtu, 1280);
@@ -4701,6 +4702,32 @@ mod tests {
             decoded_v2ray.trim().is_empty(),
             "V2Ray Base64 subscription must skip WireGuard .conf entries"
         );
+
+        if let Some(shoes_bin) = find_test_shoes_bin() {
+            for (label, content) in [
+                ("wg-server", &yaml),
+                ("wg-client-share", &share1.shoes_client_yaml),
+            ] {
+                let cfg_path = dir.path().join(format!("{label}.yaml"));
+                std::fs::write(&cfg_path, content)?;
+                let out = std::process::Command::new(&shoes_bin)
+                    .arg("check")
+                    .arg(&cfg_path)
+                    .output()?;
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if cfg!(unix) {
+                    assert!(
+                        out.status.success(),
+                        "shoes check failed on {label}:\n{stderr}\nYAML:\n{content}"
+                    );
+                } else {
+                    assert!(
+                        out.status.success() || stderr.contains("WireGuard requires Unix"),
+                        "unexpected shoes check failure on Windows for {label}:\n{stderr}\nYAML:\n{content}"
+                    );
+                }
+            }
+        }
 
         Ok(())
     }

@@ -1587,7 +1587,8 @@ mod tests {
 
     #[tokio::test]
     async fn egress_probe_sidecar_yaml_passes_real_shoes_check() -> Result<()> {
-        let (priv_k, pub_k, _) = crate::crypto_util::generate_wireguard_keypair();
+        let (priv_k, _, _) = crate::crypto_util::generate_wireguard_keypair();
+        let (_, peer_pub_k, _) = crate::crypto_util::generate_wireguard_keypair();
         let warp_group = OutboundGroupRecord {
             id: 1,
             name: "warp".into(),
@@ -1603,7 +1604,7 @@ mod tests {
                 protocol: "wireguard".into(),
                 address: "162.159.192.1:2408".into(),
                 wg_private_key: priv_k,
-                wg_public_key: pub_k,
+                wg_public_key: peer_pub_k,
                 wg_addresses: vec!["172.16.0.2/32".into(), "2606:4700:110::2/128".into()],
                 wg_allowed_ips: vec!["0.0.0.0/0".into(), "::/0".into()],
                 wg_mtu: 1280,
@@ -1674,9 +1675,15 @@ mod tests {
         assert!(relay_yaml.contains("127.0.0.1:18998"));
         assert!(relay_yaml.contains("ip_strategy: ipv4_only"));
 
-        let bin = PathBuf::from(Database::default_shoes_bin_path(std::path::Path::new(
-            "./data",
-        )));
+        let bin = std::env::var("SHOES_BIN")
+            .ok()
+            .map(|s| PathBuf::from(s.trim()))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| {
+                PathBuf::from(Database::default_shoes_bin_path(std::path::Path::new(
+                    "./data",
+                )))
+            });
         if bin.is_file() {
             let mut tmp_relay = tempfile::Builder::new().suffix(".yaml").tempfile()?;
             tmp_relay.write_all(relay_yaml.as_bytes())?;
